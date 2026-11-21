@@ -128,6 +128,8 @@ class BacktestingEngine:
         # 按自然日回放：交易日列表；当日已加载行情的标的
         self.trading_days: list[date] = []
         self._day_loaded: set[str] = set()
+        # T+1：记录已滚动到的交易日；跨日时把今仓并入昨仓（对齐 CTA 回测）
+        self._t1_trading_date: date | None = None
 
     def clear_data(self) -> None:
         """清理上次回测缓存数据"""
@@ -143,6 +145,7 @@ class BacktestingEngine:
         self.daily_df = None
         self.trading_days.clear()
         self._day_loaded.clear()
+        self._t1_trading_date = None
 
     def set_parameters(
         self,
@@ -390,6 +393,8 @@ class BacktestingEngine:
             self.output(_("策略预热 {} 个交易日").format(warmup_days))
 
         for index, day in enumerate(self.trading_days, start=1):
+            # 每个交易日开盘前滚动 T+1：昨日买入的今仓变为今日可卖昨仓
+            self._rollover_t1_positions(day)
             try:
                 day_dts: list[datetime] = self._prepare_day(day)
                 for dt in day_dts:
@@ -977,8 +982,48 @@ class BacktestingEngine:
                 strategy.vt_symbols.remove(vt_symbol)
 
     def init_t1_position(self, strategy: StrategyTemplate) -> None:
-        """回测无经纪商持仓，T+1 同步空操作。"""
+        """回测无经纪商持仓；昨/今仓由 ``_rollover_t1_positions`` 按交易日维护。"""
         return
+
+    def _rollover_t1_positions(self, day: date) -> None:
+        """交易日切换：把持仓全部记为昨仓，清今仓与卖出冻结。
+
+        实盘靠券商日切后的持仓回报 ``sync_t1_position``；回测没有经纪商，
+        在 ``run_backtesting`` 每个交易日开始时模拟一次（与 CTA 回测同口径）：
+        ``yd_pos = pos``、``td_pos = 0``。策略 ``t1=False`` 时跳过。
+        """
+        strategy: StrategyTemplate | None = getattr(self, "strategy", None)
+        if strategy is None or not getattr(strategy, "t1", False):
+            return
+
+        if self._t1_trading_date is None:
+            self._t1_trading_date = day
+            return
+        if day == self._t1_trading_date:
+            return
+
+        holdings: list[str] = []
+        for vt_symbol, pos in list(strategy.pos_data.items()):
+            position: int = max(int(pos), 0)
+            strategy.yd_pos_data[vt_symbol] = position
+            strategy.td_pos_data[vt_symbol] = 0
+            if position > 0:
+                holdings.append(f"{vt_symbol}={position}")
+        strategy.sell_frozen_data.clear()
+        prev_day: date = self._t1_trading_date
+        self._t1_trading_date = day
+        if holdings:
+            self.output(
+                _("T+1 日切 {}→{}，持仓转昨仓：{}").format(
+                    prev_day.isoformat(), day.isoformat(), "、".join(holdings)
+                )
+            )
+        else:
+            self.output(
+                _("T+1 日切 {}→{}，当前无持仓").format(
+                    prev_day.isoformat(), day.isoformat()
+                )
+            )
 
     def get_engine_type(self) -> EngineType:
         """获取引擎类型"""
