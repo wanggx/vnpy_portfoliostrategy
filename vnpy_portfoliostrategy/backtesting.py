@@ -128,6 +128,8 @@ class BacktestingEngine:
         # 按自然日回放：交易日列表；当日已加载行情的标的
         self.trading_days: list[date] = []
         self._day_loaded: set[str] = set()
+        # 初始种子标的（空池回退用）；与动态膨胀的 vt_symbols 分开
+        self._seed_symbols: list[str] = []
         # T+1：记录已滚动到的交易日；跨日时把今仓并入昨仓（对齐 CTA 回测）
         self._t1_trading_date: date | None = None
 
@@ -162,13 +164,15 @@ class BacktestingEngine:
         annual_days: int = 240
     ) -> None:
         """设置参数"""
-        self.vt_symbols = vt_symbols
+        # 拷贝，避免优化/多次回测共享同一 list 被 _register_symbol 膨胀
+        self.vt_symbols = list(vt_symbols)
+        self._seed_symbols = list(vt_symbols)
         self.interval = interval
 
-        self.rates = rates
-        self.slippages = slippages
-        self.sizes = sizes
-        self.priceticks = priceticks
+        self.rates = dict(rates)
+        self.slippages = dict(slippages)
+        self.sizes = dict(sizes)
+        self.priceticks = dict(priceticks)
 
         self.start = start
         if not end:
@@ -338,8 +342,8 @@ class BacktestingEngine:
         self._day_loaded.clear()
         symbols: set[str] = self._active_symbols() | self._near_ma_pool_for_day(day)
         if not symbols:
-            # 无池时至少用引擎初始标的撑开当日时间轴
-            symbols = set(self.vt_symbols)
+            # 无池时只用初始种子标的撑开时间轴，勿用动态膨胀后的全历史列表
+            symbols = set(self._seed_symbols)
 
         total_bars: int = 0
         for vt_symbol in sorted(symbols):
@@ -359,15 +363,27 @@ class BacktestingEngine:
         )
         return day_dts
 
+    def _symbols_to_keep_bars(self) -> set[str]:
+        """日切后仍需保留 last bar 的标的：有持仓或未完成委托。"""
+        keep: set[str] = set()
+        strategy: StrategyTemplate | None = getattr(self, "strategy", None)
+        if strategy is not None:
+            for vt_symbol, pos in strategy.pos_data.items():
+                if pos:
+                    keep.add(vt_symbol)
+        for order in self.active_limit_orders.values():
+            keep.add(order.vt_symbol)
+        return keep
+
     def _release_day(self, day: date) -> None:
-        """释放当日 history，控制内存。"""
+        """释放当日 history，控制内存；持仓/挂单标的保留 last bar 供次日合成。"""
         stale: list[tuple] = [
             key for key in self.history_data if key[0].date() == day
         ]
         for key in stale:
             self.history_data.pop(key, None)
-        # 清掉当日推送缓存；持仓标的下一交易日会重新加载
-        self.bars.clear()
+        keep: set[str] = self._symbols_to_keep_bars()
+        self.bars = {s: b for s, b in self.bars.items() if s in keep}
         self._day_loaded.clear()
 
     def run_backtesting(self) -> None:
@@ -438,6 +454,19 @@ class BacktestingEngine:
         start_poses: dict = {}
 
         for daily_result in self.daily_results.values():
+            # 持仓但当日无收盘价（停牌/未加载）：用昨收顶上，避免仓位链断裂
+            for vt_symbol, pos in start_poses.items():
+                if not pos:
+                    continue
+                if vt_symbol in daily_result.contract_results:
+                    continue
+                close = pre_closes.get(vt_symbol, 0)
+                if close:
+                    daily_result.update_close_prices({vt_symbol: close})
+                self.sizes.setdefault(vt_symbol, 1.0)
+                self.rates.setdefault(vt_symbol, 0.0)
+                self.slippages.setdefault(vt_symbol, 0.0)
+
             daily_result.calculate_pnl(
                 pre_closes,
                 start_poses,
@@ -446,7 +475,10 @@ class BacktestingEngine:
                 self.slippages,
             )
 
-            pre_closes = daily_result.close_prices
+            # 合并收盘价：当日未出现的持仓保留原价，供下一日 pre_close
+            merged_closes: dict = dict(pre_closes)
+            merged_closes.update(daily_result.close_prices)
+            pre_closes = merged_closes
             start_poses = daily_result.end_poses
 
         results: dict = defaultdict(list)
@@ -804,7 +836,10 @@ class BacktestingEngine:
     def cross_limit_order(self) -> None:
         """撮合限价委托"""
         for order in list(self.active_limit_orders.values()):
-            bar: BarData = self.bars[order.vt_symbol]
+            bar: BarData | None = self.bars.get(order.vt_symbol)
+            # 退订后若暂无 bar（且未保留 last bar），跳过本拍，避免 KeyError 中断全天
+            if bar is None:
+                continue
 
             long_cross_price: float = bar.low_price
             short_cross_price: float = bar.high_price
@@ -976,8 +1011,17 @@ class BacktestingEngine:
     def unsubscribe_symbols(
         self, strategy: StrategyTemplate, vt_symbols: list[str]
     ) -> None:
-        """回测动态退订：从策略 vt_symbols 移除（历史与引擎列表保留供持仓用）。"""
+        """回测动态退订：从策略 vt_symbols 移除（历史与引擎列表保留供持仓用）。
+
+        有未完成委托的标的跳过退订，避免撮合时 bars 缺失。
+        """
+        active_symbols: set[str] = {
+            order.vt_symbol for order in self.active_limit_orders.values()
+        }
         for vt_symbol in vt_symbols:
+            if vt_symbol in active_symbols:
+                self.output(_("退订跳过（仍有挂单）：{}").format(vt_symbol))
+                continue
             if vt_symbol in strategy.vt_symbols:
                 strategy.vt_symbols.remove(vt_symbol)
 
@@ -1242,13 +1286,13 @@ def evaluate(
     engine: BacktestingEngine = BacktestingEngine()
 
     engine.set_parameters(
-        vt_symbols=vt_symbols,
+        vt_symbols=list(vt_symbols),
         interval=interval,
         start=start,
-        rates=rates,
-        slippages=slippages,
-        sizes=sizes,
-        priceticks=priceticks,
+        rates=dict(rates),
+        slippages=dict(slippages),
+        sizes=dict(sizes),
+        priceticks=dict(priceticks),
         capital=capital,
         end=end,
     )
@@ -1265,17 +1309,20 @@ def evaluate(
 
 def wrap_evaluate(engine: BacktestingEngine, target_name: str) -> Callable:
     """包装回测配置函数以供进程池内运行"""
+    seed_symbols: list[str] = list(
+        getattr(engine, "_seed_symbols", None) or engine.vt_symbols
+    )
     func: Callable = partial(
         evaluate,
         target_name,
         engine.strategy_class,
-        engine.vt_symbols,
+        seed_symbols,
         engine.interval,
         engine.start,
-        engine.rates,
-        engine.slippages,
-        engine.sizes,
-        engine.priceticks,
+        dict(engine.rates),
+        dict(engine.slippages),
+        dict(engine.sizes),
+        dict(engine.priceticks),
         engine.capital,
         engine.end
     )

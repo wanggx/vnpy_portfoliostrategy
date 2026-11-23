@@ -768,10 +768,11 @@ class NearMaSurgeStrategy(StrategyTemplate):
         if to_subscribe:
             self.strategy_engine.subscribe_symbols(self, to_subscribe)
 
-        # 退订：已订阅但不在当日池、且无持仓的（有持仓的不退）
+        # 退订：已订阅但不在当日池、且无持仓、无挂单的（有持仓/挂单的不退）
         to_unsubscribe: list[str] = [
             vt_symbol for vt_symbol in (self.subscribed_symbols - new_set)
             if self.get_pos(vt_symbol) == 0
+            and not self._has_active_order(vt_symbol)
         ]
         if to_unsubscribe:
             self.strategy_engine.unsubscribe_symbols(self, to_unsubscribe)
@@ -890,21 +891,39 @@ class NearMaSurgeStrategy(StrategyTemplate):
             self.write_log(f"未加载 SqlApp（{SQLAPP_NAME}），无法刷新标的池")
         return sql_engine
 
-    def _previous_trade_date(self) -> str:
-        """前一交易日（严格小于策略时钟「今天」的最大选股日）。
+    def _has_active_order(self, vt_symbol: str) -> bool:
+        """该标的是否仍有未完成委托（退订前需保留）。"""
+        for vt_orderid in self.active_orderids:
+            order = self.orders.get(vt_orderid)
+            if order is not None and order.vt_symbol == vt_symbol:
+                return True
+        return False
 
-        优先 SqlApp 查 ``stock_near_ma`` 的 MAX(trade_date)；无引擎/无行时回退跳过周末。
+    def _previous_trade_date(self) -> str:
+        """前一交易日（严格小于策略时钟「今天」、且限定本行业的最大选股日）。
+
+        与回测引擎 ``_near_ma_pool_for_day`` 同口径（按 sector_name 过滤），
+        避免全表 MAX 落到别的行业日期导致本行业查空、订阅与预取池不一致。
+        无引擎/无行时回退跳过周末。
         """
         asof: datetime = self._now()
         asof_str: str = asof.strftime("%Y%m%d")
         sql_engine = self._get_sql_engine()
         if sql_engine is not None:
             try:
-                value = sql_engine.scalar(
-                    f"SELECT MAX(trade_date) FROM {self.TABLE_NAME} "
-                    f"WHERE trade_date < ?",
-                    (asof_str,),
-                )
+                sector: str = str(self.industry_name or "").strip()
+                if sector:
+                    value = sql_engine.scalar(
+                        f"SELECT MAX(trade_date) FROM {self.TABLE_NAME} "
+                        f"WHERE sector_name = ? AND trade_date < ?",
+                        (sector, asof_str),
+                    )
+                else:
+                    value = sql_engine.scalar(
+                        f"SELECT MAX(trade_date) FROM {self.TABLE_NAME} "
+                        f"WHERE trade_date < ?",
+                        (asof_str,),
+                    )
                 if value:
                     return str(value)
             except Exception as exc:  # noqa: BLE001 - 回退近似日历

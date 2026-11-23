@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>组合策略回测 · 参数面板保真示意</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #0b0d12;
+      color: #e8eaed;
+      font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+    }
+    body { padding: 24px; }
+    .note {
+      max-width: 1100px;
+      margin: 0 auto 14px;
+      color: #9aa3b2;
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    #bt-params-mock {
+      --bt-bg: #12141a;
+      --bt-panel: #1b1e26;
+      --bt-border: #2a2f3a;
+      --bt-text: #e8eaed;
+      --bt-muted: #9aa3b2;
+      --bt-accent: #3b82f6;
+      --bt-input: #0f1117;
+      --bt-bar: #161922;
+      color: var(--bt-text);
+      font-size: 13px;
+      max-width: 1100px;
+      margin: 0 auto;
+    }
+    #bt-params-mock * { box-sizing: border-box; }
+    #bt-params-mock .win {
+      background: var(--bt-bg);
+      border: 1px solid var(--bt-border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    #bt-params-mock .titlebar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 10px;
+      align-items: center;
+      padding: 10px 14px;
+      background: var(--bt-bar);
+      border-bottom: 1px solid var(--bt-border);
+    }
+    #bt-params-mock .title { font-weight: 500; margin-right: 4px; }
+    #bt-params-mock .muted { color: var(--bt-muted); }
+    #bt-params-mock .field {
+      background: var(--bt-input);
+      border: 1px solid var(--bt-border);
+      border-radius: 4px;
+      padding: 4px 10px;
+      min-height: 28px;
+      display: inline-flex;
+      align-items: center;
+    }
+    #bt-params-mock .field.focus {
+      border-color: var(--bt-accent);
+    }
+    #bt-params-mock .btn {
+      border-radius: 4px;
+      padding: 6px 14px;
+      border: 1px solid var(--bt-border);
+      background: transparent;
+      color: var(--bt-text);
+      font: inherit;
+    }
+    #bt-params-mock .btn-primary {
+      background: var(--bt-accent);
+      border-color: var(--bt-accent);
+      color: #fff;
+      font-weight: 500;
+      margin-left: auto;
+    }
+    #bt-params-mock .summary {
+      padding: 8px 14px;
+      border-bottom: 1px solid var(--bt-border);
+      background: #14171f;
+      font-size: 12px;
+      color: var(--bt-muted);
+    }
+    #bt-params-mock .summary b {
+      color: var(--bt-text);
+      font-weight: 500;
+    }
+    #bt-params-mock .params {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      border-bottom: 1px solid var(--bt-border);
+    }
+    #bt-params-mock .col {
+      padding: 14px;
+      background: var(--bt-panel);
+    }
+    #bt-params-mock .col + .col {
+      border-left: 1px solid var(--bt-border);
+    }
+    #bt-params-mock .col-h {
+      font-size: 12px;
+      color: var(--bt-muted);
+      margin-bottom: 10px;
+    }
+    #bt-params-mock .grid {
+      display: grid;
+      grid-template-columns: 108px minmax(0, 1fr);
+      gap: 8px;
+      align-items: center;
+    }
+    #bt-params-mock .grid .field {
+      width: 100%;
+    }
+    #bt-params-mock .check {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      margin-top: 12px;
+      font-size: 12px;
+      color: var(--bt-muted);
+    }
+    #bt-params-mock .box {
+      width: 14px;
+      height: 14px;
+      border: 1px solid var(--bt-border);
+      border-radius: 3px;
+      background: var(--bt-input);
+      flex: 0 0 auto;
+    }
+    #bt-params-mock .kpis {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 10px;
+      padding: 12px 14px;
+    }
+    #bt-params-mock .kpi {
+      background: var(--bt-panel);
+      border: 1px solid var(--bt-border);
+      border-radius: 8px;
+      padding: 10px;
+    }
+    #bt-params-mock .kpi .l { font-size: 12px; color: var(--bt-muted); }
+    #bt-params-mock .kpi .v { font-size: 22px; font-weight: 700; margin-top: 4px; }
+    #bt-params-mock .charts {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      padding: 0 14px 14px;
+    }
+    #bt-params-mock .chart {
+      height: 92px;
+      background: #0f1117;
+      border: 1px solid var(--bt-border);
+      border-radius: 6px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--bt-muted);
+    }
+    @media (max-width: 640px) {
+      #bt-params-mock .params,
+      #bt-params-mock .charts,
+      #bt-params-mock .kpis {
+        grid-template-columns: 1fr;
+      }
+      #bt-params-mock .col + .col { border-left: 0; border-top: 1px solid var(--bt-border); }
+      #bt-params-mock .btn-primary { margin-left: 0; width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <p class="note">
+    保真示意（未接代码）：顶栏增加「参数」；展开后左右两栏分别编辑引擎参数与策略参数副本；
+    摘要条展示本次回测将使用的关键值。可用浏览器直接打开本文件预览。
+  </p>
+  <div id="bt-params-mock" aria-label="组合策略回测参数面板保真示意">
+    <div class="win">
+      <div class="titlebar">
+        <span class="title">组合策略回测 · near_ma_surge</span>
+        <span class="muted">周期</span>
+        <span class="field">1m ▾</span>
+        <span class="muted">开始</span>
+        <span class="field">2025-11-22</span>
+        <span class="muted">结束</span>
+        <span class="field">2026-11-22</span>
+        <button type="button" class="btn" disabled>参数 ▾</button>
+        <button type="button" class="btn btn-primary" disabled>开始回测</button>
+      </div>
+
+      <div class="summary">
+        参数摘要：资金 <b>1,000,000</b>
+        · 费率 <b>万三</b>
+        · 行业 <b>半导体</b>
+        · 手数 <b>100</b>
+        · 滑点 0 · T+1 开
+      </div>
+
+      <div class="params">
+        <div class="col">
+          <div class="col-h">引擎参数（仅本次回测）</div>
+          <div class="grid">
+            <span class="muted">初始资金</span>
+            <span class="field">1000000</span>
+            <span class="muted">手续费率</span>
+            <span class="field">0.0003</span>
+            <span class="muted">滑点</span>
+            <span class="field">0</span>
+            <span class="muted">合约乘数</span>
+            <span class="field">1</span>
+          </div>
+        </div>
+        <div class="col">
+          <div class="col-h">策略参数（回测副本，默认不写回实盘）</div>
+          <div class="grid">
+            <span class="muted">industry_name</span>
+            <span class="field focus">半导体</span>
+            <span class="muted">fixed_size</span>
+            <span class="field">100</span>
+            <span class="muted">half_profit_pct</span>
+            <span class="field">0.1</span>
+            <span class="muted">clear_profit_pct</span>
+            <span class="field">0.2</span>
+          </div>
+          <div class="check">
+            <span class="box" aria-hidden="true"></span>
+            <span>保存后同步到实盘策略参数</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="kpis">
+        <div class="kpi"><div class="l">总收益</div><div class="v">--</div></div>
+        <div class="kpi"><div class="l">最大回撤</div><div class="v">--</div></div>
+        <div class="kpi"><div class="l">年化收益</div><div class="v">--</div></div>
+        <div class="kpi"><div class="l">夏普比率</div><div class="v">--</div></div>
+        <div class="kpi"><div class="l">成交次数</div><div class="v">--</div></div>
+      </div>
+
+      <div class="charts">
+        <div class="chart">资金曲线</div>
+        <div class="chart">回撤曲线</div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

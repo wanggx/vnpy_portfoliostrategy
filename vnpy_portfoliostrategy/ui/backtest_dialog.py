@@ -1,15 +1,17 @@
 """组合策略单页回测窗口（阶段四，对照 stage4-portfoliostrategy-vnpy-v7-start-backtest.png）。
 
 从策略卡片的"回测"按钮进入，绑定该策略的 strategy_name / class_name / vt_symbols /
-当前参数。可最大化的单页窗口：配置栏 / 运行状态栏 / 指标+图表区 / 明细区（左侧列表
-切换）/ 底部操作区。第一行最右固定"开始回测"主按钮。不使用 Tab，不弹独立结果窗口。
+当前参数。可最大化的单页窗口：配置栏 / 可折叠回测参数面板 / 运行状态栏 /
+指标+图表区 / 明细区（左侧列表切换）/ 底部操作区。第一行最右固定"开始回测"主按钮。
+不使用 Tab，不弹独立结果窗口。
 
 回测在后台线程执行，不阻塞 Qt 主线程；前置检查、状态机、停止、异常处理、结果展示
-均在本窗口完成。
+均在本窗口完成。参数面板含引擎参数与策略参数副本（默认不写回实盘）。
 """
 from __future__ import annotations
 
 from bisect import bisect_left
+from copy import deepcopy
 from datetime import date, datetime
 from typing import Any, Callable
 
@@ -214,7 +216,8 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
         self.strategy_name: str = strategy_name
         self.strategy_class_name: str = strategy_class_name
         self.vt_symbols: list[str] = vt_symbols
-        self.strategy_setting: dict = strategy_setting
+        # 实盘卡传入的初始值；面板里编辑的是副本，除非勾选同步
+        self.strategy_setting: dict = dict(strategy_setting)
 
         self._status: str = BacktestStatus.IDLE
         self._engine: BacktestingEngine | None = None
@@ -232,12 +235,16 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
         self._logs: list = []
         self._daily_df: Any = None
         self._did_layout_splitters: bool = False
+        self._engine_edits: dict[str, tuple[QtWidgets.QLineEdit, type]] = {}
+        self._strategy_edits: dict[str, tuple[QtWidgets.QLineEdit, type]] = {}
+        self._params_expanded: bool = False
 
         self._init_ui()
         self.signal_log.connect(self._append_log)
         self.signal_status.connect(self._set_status_slot)
         self.signal_progress.connect(self._set_progress)
         self.signal_finished.connect(self._on_finished)
+        self._refresh_param_summary()
 
     def _init_ui(self) -> None:
         self.setWindowTitle(f"组合策略回测 - {self.strategy_name}")
@@ -268,6 +275,10 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
         self.market_db_label: QtWidgets.QLabel = QtWidgets.QLabel("行情数据：vnpy.duckdb")
         self.quality_label: QtWidgets.QLabel = QtWidgets.QLabel("数据质量：--")
 
+        self.params_button: QtWidgets.QPushButton = QtWidgets.QPushButton("参数 ▾")
+        self.params_button.setToolTip("展开/收起回测参数（引擎 + 策略副本）")
+        self.params_button.clicked.connect(self._toggle_params_panel)
+
         self.run_button: QtWidgets.QPushButton = QtWidgets.QPushButton("开始回测")
         self.run_button.clicked.connect(self._on_run)
 
@@ -282,7 +293,19 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
         config_row.addWidget(self.market_db_label)
         config_row.addWidget(self.quality_label)
         config_row.addStretch()
+        config_row.addWidget(self.params_button)
         config_row.addWidget(self.run_button)
+
+        # 1b. 参数摘要 + 可折叠双栏面板（对照 doc/backtest-params-mockup.html）
+        self.param_summary: QtWidgets.QLabel = QtWidgets.QLabel("参数摘要：--")
+        self.param_summary.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        self.param_summary.setWordWrap(True)
+        self.param_summary.setStyleSheet(
+            "color: #9aa3b2; font-size: 12px; padding: 4px 2px;"
+        )
+
+        self.params_panel: QtWidgets.QWidget = self._build_params_panel()
+        self.params_panel.setVisible(False)
 
         # 2. 运行状态栏：进度一行，提示单独下一行，避免右侧文案刷新挤闪进度条
         self.status_label: QtWidgets.QLabel = QtWidgets.QLabel(f"状态：{BacktestStatus.IDLE}")
@@ -412,6 +435,8 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
 
         vbox: QtWidgets.QVBoxLayout = QtWidgets.QVBoxLayout()
         vbox.addLayout(config_row)
+        vbox.addWidget(self.param_summary)
+        vbox.addWidget(self.params_panel)
         vbox.addLayout(status_row)
         vbox.addLayout(kpi_row)
         vbox.addWidget(self._mid_split, 1)
@@ -505,12 +530,214 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
         panel.setLayout(layout)
         return panel
 
+    def _build_params_panel(self) -> QtWidgets.QWidget:
+        """双栏参数面板：左引擎、右策略副本。"""
+        panel = QtWidgets.QFrame()
+        panel.setObjectName("btParamsPanel")
+        panel.setStyleSheet(
+            "QFrame#btParamsPanel {"
+            "  background-color: #1b1e26;"
+            "  border: 1px solid #2a2f3a;"
+            "  border-radius: 6px;"
+            "}"
+        )
+
+        engine_defaults: dict[str, float] = {
+            "capital": 1_000_000.0,
+            "rate": 0.0003,
+            "slippage": 0.0,
+            "size": 1.0,
+        }
+        engine_labels: dict[str, str] = {
+            "capital": "初始资金",
+            "rate": "手续费率",
+            "slippage": "滑点",
+            "size": "合约乘数",
+        }
+        engine_form = QtWidgets.QFormLayout()
+        engine_form.setContentsMargins(12, 8, 12, 8)
+        engine_form.setSpacing(8)
+        engine_title = QtWidgets.QLabel("引擎参数（仅本次回测）")
+        engine_title.setStyleSheet("color: #9aa3b2; font-size: 12px;")
+        engine_form.addRow(engine_title)
+        self._engine_edits = {}
+        for key, value in engine_defaults.items():
+            edit = QtWidgets.QLineEdit(str(value))
+            edit.setValidator(QtGui.QDoubleValidator())
+            edit.textChanged.connect(self._refresh_param_summary)
+            engine_form.addRow(engine_labels[key], edit)
+            self._engine_edits[key] = (edit, float)
+
+        strategy_form = QtWidgets.QFormLayout()
+        strategy_form.setContentsMargins(12, 8, 12, 8)
+        strategy_form.setSpacing(8)
+        strategy_title = QtWidgets.QLabel("策略参数（回测副本，默认不写回实盘）")
+        strategy_title.setStyleSheet("color: #9aa3b2; font-size: 12px;")
+        strategy_form.addRow(strategy_title)
+        self._strategy_edits = {}
+        for name, value in self.strategy_setting.items():
+            type_ = type(value)
+            edit = QtWidgets.QLineEdit(str(value))
+            if type_ is int:
+                edit.setValidator(QtGui.QIntValidator())
+            elif type_ is float:
+                edit.setValidator(QtGui.QDoubleValidator())
+            edit.textChanged.connect(self._refresh_param_summary)
+            strategy_form.addRow(name, edit)
+            self._strategy_edits[name] = (edit, type_)
+
+        self.sync_live_check = QtWidgets.QCheckBox("保存后同步到实盘策略参数")
+        self.sync_live_check.setChecked(False)
+        self.sync_live_check.setStyleSheet("color: #9aa3b2; font-size: 12px;")
+        strategy_form.addRow(self.sync_live_check)
+
+        engine_box = QtWidgets.QWidget()
+        engine_box.setLayout(engine_form)
+        strategy_box = QtWidgets.QWidget()
+        strategy_box.setLayout(strategy_form)
+
+        row = QtWidgets.QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+        row.addWidget(engine_box, 1)
+        sep = QtWidgets.QFrame()
+        sep.setFrameShape(QtWidgets.QFrame.Shape.VLine)
+        sep.setStyleSheet("color: #2a2f3a;")
+        row.addWidget(sep)
+        row.addWidget(strategy_box, 1)
+        panel.setLayout(row)
+        return panel
+
+    def _toggle_params_panel(self) -> None:
+        """展开/收起参数面板。"""
+        self._params_expanded = not self._params_expanded
+        self.params_panel.setVisible(self._params_expanded)
+        self.params_button.setText("参数 ▴" if self._params_expanded else "参数 ▾")
+
+    @staticmethod
+    def _format_rate(rate: float) -> str:
+        """常用费率口语化；其余原样显示。"""
+        known = {
+            0.0003: "万三",
+            0.0002: "万二",
+            0.0001: "万一",
+        }
+        for key, label in known.items():
+            if abs(rate - key) < 1e-12:
+                return label
+        return f"{rate:g}"
+
+    def _parse_edit_value(self, edit: QtWidgets.QLineEdit, type_: type) -> Any:
+        """按类型解析输入框；空串/非法抛 ValueError。"""
+        text = edit.text().strip()
+        if type_ is bool:
+            if text in ("True", "true", "1"):
+                return True
+            if text in ("False", "false", "0"):
+                return False
+            raise ValueError(f"布尔值无效：{text}")
+        if text == "":
+            raise ValueError("不能为空")
+        return type_(text)
+
+    def _read_engine_params(self) -> dict[str, float]:
+        """读取引擎参数面板。"""
+        out: dict[str, float] = {}
+        for name, (edit, type_) in self._engine_edits.items():
+            out[name] = float(self._parse_edit_value(edit, type_))
+        if out.get("capital", 0) <= 0:
+            raise ValueError("初始资金必须大于 0")
+        if out.get("size", 0) <= 0:
+            raise ValueError("合约乘数必须大于 0")
+        if out.get("rate", 0) < 0 or out.get("slippage", 0) < 0:
+            raise ValueError("费率/滑点不能为负")
+        return out
+
+    def _read_strategy_setting(self) -> dict:
+        """读取策略参数副本。"""
+        setting: dict = {}
+        for name, (edit, type_) in self._strategy_edits.items():
+            setting[name] = self._parse_edit_value(edit, type_)
+        return setting
+
+    def _refresh_param_summary(self) -> None:
+        """根据当前面板刷新摘要条。"""
+        if not hasattr(self, "param_summary"):
+            return
+        try:
+            engine = self._read_engine_params()
+            setting = self._read_strategy_setting()
+        except Exception as ex:  # noqa: BLE001
+            self.param_summary.setText(f"参数摘要：填写有误（{ex}）")
+            return
+
+        parts: list[str] = [
+            f"资金 <b>{engine['capital']:,.0f}</b>",
+            f"费率 <b>{self._format_rate(engine['rate'])}</b>",
+        ]
+        preferred = ("industry_name", "fixed_size", "half_profit_pct", "clear_profit_pct")
+        shown = 0
+        for key in preferred:
+            if key in setting:
+                parts.append(f"{key} <b>{setting[key]}</b>")
+                shown += 1
+        for key, value in setting.items():
+            if key in preferred:
+                continue
+            if shown >= 3:
+                break
+            parts.append(f"{key} <b>{value}</b>")
+            shown += 1
+        parts.append(f"滑点 {engine['slippage']:g}")
+        self.param_summary.setText("参数摘要：" + " · ".join(parts))
+
+    def _collect_run_params(self) -> tuple[bool, str]:
+        """主线程收集本次回测参数，供后台线程使用。"""
+        try:
+            engine = self._read_engine_params()
+            setting = self._read_strategy_setting()
+        except Exception as ex:  # noqa: BLE001
+            return False, f"参数无效：{ex}"
+
+        self._run_capital = engine["capital"]
+        self._run_rate = engine["rate"]
+        self._run_slippage = engine["slippage"]
+        self._run_size = engine["size"]
+        self._run_pricetick = 0.01
+        self._run_strategy_setting = deepcopy(setting)
+        self._run_sync_live = bool(self.sync_live_check.isChecked())
+        return True, ""
+
+    def _sync_params_to_live(self, setting: dict) -> None:
+        """可选：把策略参数副本写回实盘策略卡。"""
+        try:
+            self.strategy_engine.edit_strategy(self.strategy_name, setting)
+            self.strategy_setting = dict(setting)
+            self.signal_log.emit("已同步策略参数到实盘")
+        except Exception as ex:  # noqa: BLE001
+            self.signal_log.emit(f"同步实盘参数失败：{ex}")
+
+    def _set_params_enabled(self, enabled: bool) -> None:
+        """运行中禁用参数编辑。"""
+        self.params_button.setEnabled(enabled)
+        for edit, _ in self._engine_edits.values():
+            edit.setEnabled(enabled)
+        for edit, _ in self._strategy_edits.values():
+            edit.setEnabled(enabled)
+        self.sync_live_check.setEnabled(enabled)
+
     def _update_buttons(self) -> None:
         """根据状态切换底部按钮。"""
-        self.run_button.setEnabled(self._status in (BacktestStatus.IDLE, BacktestStatus.COMPLETED,
-                                                    BacktestStatus.STOPPED, BacktestStatus.FAILED))
+        idle_like = self._status in (
+            BacktestStatus.IDLE,
+            BacktestStatus.COMPLETED,
+            BacktestStatus.STOPPED,
+            BacktestStatus.FAILED,
+        )
+        self.run_button.setEnabled(idle_like)
         self.stop_button.setEnabled(self._status == BacktestStatus.RUNNING)
         self.export_button.setEnabled(self._status == BacktestStatus.COMPLETED)
+        self._set_params_enabled(idle_like)
 
     def _set_status(self, status: str) -> None:
         self._status = status
@@ -561,6 +788,13 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
         """点击开始回测：先检查，通过后在后台线程跑回测。"""
         if not self._validate():
             return
+        ok, err = self._collect_run_params()
+        if not ok:
+            self._fail(err)
+            return
+        if self._run_sync_live:
+            self._sync_params_to_live(self._run_strategy_setting)
+
         self._stop_flag = False
         self._set_status(BacktestStatus.RUNNING)
         self._progress_phase = "load"
@@ -603,15 +837,23 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
             start: datetime = datetime(sd.year(), sd.month(), sd.day())
             end: datetime = datetime(ed.year(), ed.month(), ed.day(), 23, 59, 59)
 
-            # 简化参数：rate/slippage/size/pricetick 用默认 0（回测不撮合细节）
-            rates = {s: 0.0 for s in self.vt_symbols}
-            slippages = {s: 0.0 for s in self.vt_symbols}
-            sizes = {s: 1.0 for s in self.vt_symbols}
-            priceticks = {s: 0.01 for s in self.vt_symbols}
+            capital = float(getattr(self, "_run_capital", 1_000_000.0))
+            rate = float(getattr(self, "_run_rate", 0.0))
+            slippage = float(getattr(self, "_run_slippage", 0.0))
+            size = float(getattr(self, "_run_size", 1.0))
+            pricetick = float(getattr(self, "_run_pricetick", 0.01))
+            strategy_setting = dict(
+                getattr(self, "_run_strategy_setting", self.strategy_setting)
+            )
+
+            rates = {s: rate for s in self.vt_symbols}
+            slippages = {s: slippage for s in self.vt_symbols}
+            sizes = {s: size for s in self.vt_symbols}
+            priceticks = {s: pricetick for s in self.vt_symbols}
 
             engine.set_parameters(
                 self.vt_symbols, interval, start, rates, slippages,
-                sizes, priceticks, capital=1_000_000, end=end,
+                sizes, priceticks, capital=capital, end=end,
             )
 
             # 注入 ReplaySentimentContext（阶段四核心）
@@ -622,7 +864,7 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
             if strategy_class is None:
                 self._fail_output(f"找不到策略类 {self.strategy_class_name}")
                 return
-            engine.add_strategy(strategy_class, self.strategy_setting)
+            engine.add_strategy(strategy_class, strategy_setting)
 
             self._progress_phase = "load"
             engine.load_data()
@@ -969,6 +1211,17 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
             f.write(f"区间：{self.start_date.date().toString() } ~ {self.end_date.date().toString()}\n")
             f.write(f"行情数据库：vnpy.duckdb\n情绪数据库：vnpy.duckdb\n")
             f.write(f"数据质量：{self.quality_label.text()}\n")
+            capital = getattr(self, "_run_capital", None)
+            rate = getattr(self, "_run_rate", None)
+            slippage = getattr(self, "_run_slippage", None)
+            size = getattr(self, "_run_size", None)
+            setting = getattr(self, "_run_strategy_setting", self.strategy_setting)
+            if capital is not None:
+                f.write(
+                    f"引擎参数：capital={capital} rate={rate} "
+                    f"slippage={slippage} size={size}\n"
+                )
+            f.write(f"策略参数：{setting}\n")
             f.write("\n=== 绩效 ===\n")
             for k, v in stats.items():
                 f.write(f"{k}: {v}\n")
