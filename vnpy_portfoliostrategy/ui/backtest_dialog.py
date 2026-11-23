@@ -575,7 +575,10 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
         strategy_title.setStyleSheet("color: #9aa3b2; font-size: 12px;")
         strategy_form.addRow(strategy_title)
         self._strategy_edits = {}
-        for name, value in self.strategy_setting.items():
+        for name in self._strategy_parameter_names():
+            if name not in self.strategy_setting:
+                continue
+            value = self.strategy_setting[name]
             type_ = type(value)
             edit = QtWidgets.QLineEdit(str(value))
             if type_ is int:
@@ -653,6 +656,16 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
             raise ValueError("费率/滑点不能为负")
         return out
 
+    def _strategy_parameter_names(self) -> list[str]:
+        """当前策略类的 ``parameters`` 名单（含模板补齐的 ``t1``）。"""
+        cls = self.strategy_engine.classes.get(self.strategy_class_name)
+        if cls is None:
+            return list(self.strategy_setting.keys())
+        getter = getattr(cls, "get_class_parameter_names", None)
+        if callable(getter):
+            return list(getter())
+        return list(getattr(cls, "parameters", ()) or ())
+
     def _read_strategy_setting(self) -> dict:
         """读取策略参数副本。"""
         setting: dict = {}
@@ -675,18 +688,14 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
             f"资金 <b>{engine['capital']:,.0f}</b>",
             f"费率 <b>{self._format_rate(engine['rate'])}</b>",
         ]
-        preferred = ("industry_name", "fixed_size", "half_profit_pct", "clear_profit_pct")
+        # 按策略类 parameters 顺序取摘要，不写死某一策略字段
         shown = 0
-        for key in preferred:
-            if key in setting:
-                parts.append(f"{key} <b>{setting[key]}</b>")
-                shown += 1
-        for key, value in setting.items():
-            if key in preferred:
+        for key in self._strategy_parameter_names():
+            if key not in setting:
                 continue
-            if shown >= 3:
+            if shown >= 4:
                 break
-            parts.append(f"{key} <b>{value}</b>")
+            parts.append(f"{key} <b>{setting[key]}</b>")
             shown += 1
         parts.append(f"滑点 {engine['slippage']:g}")
         self.param_summary.setText("参数摘要：" + " · ".join(parts))
@@ -822,13 +831,13 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
             engine = BacktestingEngine()
             self._engine = engine
             engine.output = self._on_output
-            # 注入实盘 SqlApp，供策略 refresh_universe 读 stock_near_ma
+            # 注入实盘已加载的 SqlApp 等子引擎，供策略经 MainEngine.get_engine 查库
             try:
                 from vnpy_sqlapp import APP_NAME as _SQLAPP_NAME
                 from ..backtesting import _BacktestMainEngine
-                sql_engine = self.strategy_engine.main_engine.get_engine(_SQLAPP_NAME)
-                engine.main_engine = _BacktestMainEngine(sql_engine=sql_engine)
-            except Exception:  # noqa: BLE001 - 无 SqlApp 时选股池刷新会跳过
+                app_engine = self.strategy_engine.main_engine.get_engine(_SQLAPP_NAME)
+                engine.main_engine = _BacktestMainEngine(app_engine=app_engine)
+            except Exception:  # noqa: BLE001 - 无对应子引擎时策略查库钩子自行降级
                 pass
 
             interval: Interval = self.INTERVAL_OPTIONS[self.interval_combo.currentIndex()][1]

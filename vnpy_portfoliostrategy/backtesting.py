@@ -36,9 +36,9 @@ INTERVAL_DELTA_MAP: dict[Interval, timedelta] = {
 class _BacktestMainEngine:
     """回测用空主引擎：满足策略侧 get_contract / get_engine 等只读调用。"""
 
-    def __init__(self, sql_engine: Any = None) -> None:
-        # 注入实盘 SqlApp，供策略 get_day_subscribe_symbols / refresh_universe 等查库
-        self._sql_engine: Any = sql_engine
+    def __init__(self, app_engine: Any = None) -> None:
+        # 可选注入 MainEngine 子引擎（如 SqlApp），供策略经 get_engine 查库；基础层不关心表名。
+        self._app_engine: Any = app_engine
 
     def get_contract(self, vt_symbol: str) -> Any:
         return None
@@ -47,10 +47,10 @@ class _BacktestMainEngine:
         return []
 
     def get_engine(self, name: str) -> Any:
-        if self._sql_engine is None:
+        if self._app_engine is None:
             return None
-        if name == getattr(self._sql_engine, "engine_name", None):
-            return self._sql_engine
+        if name == getattr(self._app_engine, "engine_name", None):
+            return self._app_engine
         return None
 
     def get_gateway(self, name: str) -> Any:
@@ -104,8 +104,8 @@ class BacktestingEngine:
         # 为 None 时信号器无历史情绪，按既有保守降级。不启动 MarketSentimentEngine 后台线程。
         self.sentiment_context: Any = None
 
-        # 与实盘 StrategyEngine 对齐的只读/空操作接口：NearMaSurgeStrategy.on_init
-        # 会读 strategy_data、调 subscribe_symbols；回测无持久化、无真实订阅。
+        # 与实盘 StrategyEngine 对齐：策略 on_init 可能读 strategy_data / 调订阅；
+        # 回测无持久化、无真实订阅，提供空实现即可。
         self.strategy_data: dict[str, dict] = {}
         self.main_engine: Any = _BacktestMainEngine()
         # 按自然日回放：交易日列表；当日已加载行情的标的
@@ -282,12 +282,10 @@ class BacktestingEngine:
         """取一天行情：当日应订阅 ∪ 当前订阅 ∪ 持仓；返回当日时间戳序列。"""
         self._day_loaded.clear()
         day_subs: set[str] = set()
-        getter = getattr(self.strategy, "get_day_subscribe_symbols", None)
-        if callable(getter):
-            try:
-                day_subs = set(getter(day) or ())
-            except Exception as exc:  # noqa: BLE001 - 预取失败不阻断当日回放
-                self.output(_("取当日订阅标的失败 {}：{}").format(day.isoformat(), exc))
+        try:
+            day_subs = set(self.strategy.get_day_subscribe_symbols(day) or ())
+        except Exception as exc:  # noqa: BLE001 - 预取失败不阻断当日回放
+            self.output(_("取当日订阅标的失败 {}：{}").format(day.isoformat(), exc))
         symbols: set[str] = self._active_symbols() | day_subs
         if not symbols:
             # 无池时只用初始种子标的撑开时间轴，勿用动态膨胀后的全历史列表
@@ -345,11 +343,8 @@ class BacktestingEngine:
         """
         if not self.strategy.inited:
             return
-        getter = getattr(self.strategy, "iter_session_hook_datetimes", None)
-        if not callable(getter):
-            return
         first_dt: datetime | None = day_dts[0] if day_dts else None
-        for hook_dt in getter(day):
+        for hook_dt in self.strategy.iter_session_hook_datetimes(day):
             if first_dt is not None and hook_dt >= first_dt:
                 break
             self.datetime = hook_dt
@@ -363,11 +358,8 @@ class BacktestingEngine:
         """日末补触发晚于最后一根 bar 的钩子（如收盘 15:15，末 bar 常为 15:00）。"""
         if not self.strategy.inited:
             return
-        getter = getattr(self.strategy, "iter_session_hook_datetimes", None)
-        if not callable(getter):
-            return
         last_dt: datetime | None = day_dts[-1] if day_dts else None
-        for hook_dt in getter(day):
+        for hook_dt in self.strategy.iter_session_hook_datetimes(day):
             if last_dt is not None and hook_dt <= last_dt:
                 continue
             self.datetime = hook_dt
