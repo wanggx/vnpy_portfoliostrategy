@@ -30,7 +30,8 @@ from vnpy.trader.event import (
     EVENT_ORDER,
     EVENT_TRADE,
     EVENT_POSITION,
-    EVENT_ACCOUNT
+    EVENT_ACCOUNT,
+    EVENT_TIMER,
 )
 from vnpy.trader.constant import (
     Direction,
@@ -113,9 +114,16 @@ class StrategyEngine(BaseEngine):
         self.event_engine.register(EVENT_TRADE, self.process_trade_event)
         self.event_engine.register(EVENT_POSITION, self.process_position_event)
         self.event_engine.register(EVENT_ACCOUNT, self.process_account_event)
+        self.event_engine.register(EVENT_TIMER, self.process_timer_event)
 
         log_engine: LogEngine = self.main_engine.get_engine("log")
         log_engine.register_log(EVENT_PORTFOLIO_LOG)
+
+    def process_timer_event(self, event: Event) -> None:
+        """定时器推送：驱动策略 ``on_time``（开/收盘钩子等）。"""
+        for strategy in self.strategies.values():
+            if strategy.inited:
+                self.call_strategy_func(strategy, strategy.on_time)
 
     def init_datafeed(self) -> None:
         """初始化数据服务"""

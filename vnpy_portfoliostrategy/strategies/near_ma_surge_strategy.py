@@ -1,4 +1,4 @@
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 
 import numpy as np
 
@@ -242,8 +242,8 @@ class NearMaSurgeStrategy(StrategyTemplate):
         """策略初始化回调
 
         引擎在 ``on_init`` 返回后即按 ``vt_symbols`` 订阅并把 ``inited`` 置 True，
-        此后就会收到 ``on_tick``。此处仅还原订阅集合；当日标的池刷新由
-        ``on_tick`` 日切逻辑触发。
+        此后就会收到 ``on_tick`` / ``on_time``。此处仅还原订阅集合；当日标的池
+        由默认开盘回调 ``on_trading_open``（09:15）触发。
         """
         self.write_log("策略初始化")
         t = datetime.now()
@@ -253,6 +253,27 @@ class NearMaSurgeStrategy(StrategyTemplate):
         self.buy_signal: BuyAggregator = BuyAggregator(self)
         # 卖出总信号：按 vt_symbol 聚合卖出子信号，情绪卖出优先，其次价格卖出
         self.sell_signal: SellAggregator = SellAggregator(self)
+
+    def on_trading_open(self) -> None:
+        """开盘锚点（09:15）：刷新当日标的池与布林上轨。"""
+        if self._refresh_allowed():
+            self.refresh_universe()
+        today: str = self._now().strftime("%Y%m%d")
+        if today != self.boll_date:
+            self.boll_date = today
+            self._refresh_boll_bands()
+
+    def on_time(self) -> None:
+        """时钟回调：先走模板开/收盘钩子；查空后按 ``REFRESH_RETRY_SEC`` 重试选股。"""
+        super().on_time()
+        now: datetime = self._now()
+        today: str = now.strftime("%Y%m%d")
+        if (
+            today != self.last_refresh_date
+            and now.time() >= self.REFRESH_TIME
+            and self._refresh_allowed()
+        ):
+            self.refresh_universe()
 
     def on_start(self) -> None:
         """策略启动回调"""
@@ -409,43 +430,28 @@ class NearMaSurgeStrategy(StrategyTemplate):
         return tick.datetime.time() >= self.MARKET_OPEN_TIME
 
     def on_tick(self, tick: TickData) -> None:
-        """行情推送回调：日切刷新 + 信号分发 + 下单
+        """行情推送回调：信号分发 + 下单
 
-        策略为协调器：日切刷新标的池、转发行情给信号器、按 ``SignalResult`` 的
-        type 下单；拉升检测/行业过滤/卖出判定均下沉到买入/卖出子信号。
+        策略为协调器：转发行情给信号器、按 ``SignalResult`` 下单；日切选股 /
+        布林由 ``on_trading_open`` / ``on_time`` 负责，不在 tick 里重复日切。
         """
-        # 1. 日切刷新：日期变更且到盘前刷新时刻（09:15），重新拉取当日池；随后刷新布林
-        #    上轨。顺序不能颠倒：refresh_universe 末尾会同步 T+1 昨仓，之后 get_sellable
-        #    才是"今天的可卖量"；boll_date 是内存标记，盘中重启当天也会补算一次
-        tick_date: str = tick.datetime.strftime("%Y%m%d")
-        tick_time = tick.datetime.time()
-        if (
-            tick_date != self.last_refresh_date
-            and tick_time >= self.REFRESH_TIME
-            and self._refresh_allowed()
-        ):
-            self.refresh_universe()
-        if tick_date != self.boll_date and tick_time >= self.REFRESH_TIME:
-            self.boll_date = tick_date
-            self._refresh_boll_bands()
-
         # 未启动（仅初始化 / 已停止）时不做买卖判定：send_order 在 trading=False 时
         # 直接返回空列表，若继续判定仍会写 entered / entry_prices 并推送"已买入"消息，
         # 实际一张委托都没有，且当天再也不会买这只票
         if not self.trading:
             return
 
-        # 集合竞价时段仅刷新标的池，不做买卖判定与窗口采样
+        # 集合竞价时段不做买卖判定与窗口采样（选股已在 09:15 on_trading_open）
         if not self._is_trading_session(tick):
             return
 
-        # 2. 卖出委托监控：挂满 SELL_ORDER_TIMEOUT 仍未全部成交则告警并撤单
+        # 1. 卖出委托监控：挂满 SELL_ORDER_TIMEOUT 仍未全部成交则告警并撤单
         self.sell_monitor.check()
 
         vt_symbol: str = tick.vt_symbol
         pos: int = self.get_pos(vt_symbol)
 
-        # 3. 有持仓且可卖量 > 0 才走卖出分支（情绪卖出 / 止损 / 移动止盈 / 分档止盈）
+        # 2. 有持仓且可卖量 > 0 才走卖出分支（情绪卖出 / 止损 / 移动止盈 / 分档止盈）
         if pos > 0:
             sellable: int = self.get_sellable(vt_symbol)
             if sellable > 0:
@@ -475,7 +481,7 @@ class NearMaSurgeStrategy(StrategyTemplate):
                         )
             return
 
-        # 4. 无持仓标的走买入分支：仅当日池内标的才做拉升检测（总信号维护窗口 +
+        # 3. 无持仓标的走买入分支：仅当日池内标的才做拉升检测（总信号维护窗口 +
         #    拉升判定 + 行业过滤）；非池内标的不创建子信号，避免无谓采样与残留
         if vt_symbol not in self.target_symbols:
             return
@@ -674,6 +680,10 @@ class NearMaSurgeStrategy(StrategyTemplate):
             f"开平 {offset} 价格 {order.price:.2f} 委托 {order.volume} 成交 {order.traded}"
         )
 
+    def get_day_subscribe_symbols(self, day: date) -> set[str]:
+        """回测预取：``day`` 对应选股池（前一选股日成分），不含持仓。"""
+        return self._pool_vt_symbols_for_asof(day)
+
     def refresh_universe(self) -> None:
         """每日刷新标的池：按前一交易日查库取当日成分 → 订阅新标的 → 退订不在池中且无持仓的旧标的
 
@@ -683,11 +693,10 @@ class NearMaSurgeStrategy(StrategyTemplate):
         此时若标的池为空（手工清过持久化数据 / 首次初始化），回退为当前订阅集合，
         避免空池让买入判定全天静默短路。
         """
-        sql_engine = self._get_sql_engine()
-        if sql_engine is None:
+        if self._get_sql_engine() is None:
             return
 
-        # 记录本次尝试时间：查空/异常时不写 last_refresh_date，on_tick 会按
+        # 记录本次尝试时间：查空/异常时不写 last_refresh_date，on_time 会按
         # REFRESH_RETRY_SEC 节流重试（09:15 后数据才落地的场景）
         self.last_refresh_attempt = self._now()
 
@@ -699,17 +708,9 @@ class NearMaSurgeStrategy(StrategyTemplate):
             f"刷新-取前一交易日耗时 {(self._now() - t_trade_date).total_seconds():.2f}s "
             f"trade_date={trade_date}"
         )
-        sector: str = self.industry_name.replace("'", "''")
-        # 显式列出全部列，按 stock_near_ma 表结构
-        sql: str = (
-            f"SELECT trade_date, sector_name, code, name, close, high52w, "
-            f"score, near_dates, near_days, near_values "
-            f"FROM {self.TABLE_NAME} "
-            f"WHERE sector_name = '{sector}' AND trade_date = '{trade_date}'"
-        )
         t_query: datetime = self._now()
         try:
-            rows: list[dict] = sql_engine.query_all(sql)
+            rows: list[dict] = self._load_pool_rows(trade_date)
             self.write_log(
                 f"刷新-数据库查询耗时 {(self._now() - t_query).total_seconds():.2f}s "
                 f"返回 {len(rows)} 行"
@@ -884,10 +885,10 @@ class NearMaSurgeStrategy(StrategyTemplate):
             return ""
         return f"{symbol}{suffix}"
 
-    def _get_sql_engine(self) -> any:
-        """获取 SqlApp 引擎，取不到时写日志返回 None"""
+    def _get_sql_engine(self, *, log_missing: bool = True) -> any:
+        """获取 SqlApp 引擎，取不到时可选写日志返回 None。"""
         sql_engine = self.strategy_engine.main_engine.get_engine(SQLAPP_NAME)
-        if sql_engine is None:
+        if sql_engine is None and log_missing:
             self.write_log(f"未加载 SqlApp（{SQLAPP_NAME}），无法刷新标的池")
         return sql_engine
 
@@ -899,35 +900,76 @@ class NearMaSurgeStrategy(StrategyTemplate):
                 return True
         return False
 
+    def _resolve_pool_trade_date(self, asof_str: str) -> str:
+        """严格小于 asof、且限定本行业的最大选股日；查不到返回空串。"""
+        sql_engine = self._get_sql_engine(log_missing=False)
+        if sql_engine is None:
+            return ""
+        try:
+            sector: str = str(self.industry_name or "").strip()
+            if sector:
+                value = sql_engine.scalar(
+                    f"SELECT MAX(trade_date) FROM {self.TABLE_NAME} "
+                    f"WHERE sector_name = ? AND trade_date < ?",
+                    (sector, asof_str),
+                )
+            else:
+                value = sql_engine.scalar(
+                    f"SELECT MAX(trade_date) FROM {self.TABLE_NAME} "
+                    f"WHERE trade_date < ?",
+                    (asof_str,),
+                )
+            return str(value) if value else ""
+        except Exception as exc:  # noqa: BLE001
+            self.write_log(f"查选股表取前一交易日失败：{exc}")
+            return ""
+
+    def _load_pool_rows(self, trade_date: str) -> list[dict]:
+        """按行业 + 选股日读取 stock_near_ma 全行。"""
+        sql_engine = self._get_sql_engine(log_missing=False)
+        if sql_engine is None or not trade_date:
+            return []
+        sector: str = self.industry_name.replace("'", "''")
+        sql: str = (
+            f"SELECT trade_date, sector_name, code, name, close, high52w, "
+            f"score, near_dates, near_days, near_values "
+            f"FROM {self.TABLE_NAME} "
+            f"WHERE sector_name = '{sector}' AND trade_date = '{trade_date}'"
+        )
+        return list(sql_engine.query_all(sql) or [])
+
+    def _pool_vt_symbols_for_asof(self, asof: date | datetime) -> set[str]:
+        """会话日 asof 对应选股池（前一选股日成分）的 vt_symbol 集合。"""
+        if isinstance(asof, datetime):
+            asof_str: str = asof.strftime("%Y%m%d")
+        else:
+            asof_str = asof.strftime("%Y%m%d")
+        trade_date: str = self._resolve_pool_trade_date(asof_str)
+        if not trade_date:
+            return set()
+        try:
+            rows: list[dict] = self._load_pool_rows(trade_date)
+        except Exception as exc:  # noqa: BLE001
+            self.write_log(f"取选股池失败 asof={asof_str}：{exc}")
+            return set()
+        pool: set[str] = set()
+        for row in rows:
+            vt_symbol: str = self._code_to_vt_symbol(str(row.get("code", "")))
+            if vt_symbol:
+                pool.add(vt_symbol)
+        return pool
+
     def _previous_trade_date(self) -> str:
         """前一交易日（严格小于策略时钟「今天」、且限定本行业的最大选股日）。
 
-        与回测引擎 ``_near_ma_pool_for_day`` 同口径（按 sector_name 过滤），
-        避免全表 MAX 落到别的行业日期导致本行业查空、订阅与预取池不一致。
+        与 ``get_day_subscribe_symbols`` / 回测预取同口径（按 sector_name 过滤）。
         无引擎/无行时回退跳过周末。
         """
         asof: datetime = self._now()
         asof_str: str = asof.strftime("%Y%m%d")
-        sql_engine = self._get_sql_engine()
-        if sql_engine is not None:
-            try:
-                sector: str = str(self.industry_name or "").strip()
-                if sector:
-                    value = sql_engine.scalar(
-                        f"SELECT MAX(trade_date) FROM {self.TABLE_NAME} "
-                        f"WHERE sector_name = ? AND trade_date < ?",
-                        (sector, asof_str),
-                    )
-                else:
-                    value = sql_engine.scalar(
-                        f"SELECT MAX(trade_date) FROM {self.TABLE_NAME} "
-                        f"WHERE trade_date < ?",
-                        (asof_str,),
-                    )
-                if value:
-                    return str(value)
-            except Exception as exc:  # noqa: BLE001 - 回退近似日历
-                self.write_log(f"查选股表取前一交易日失败，回退近似：{exc}")
+        value: str = self._resolve_pool_trade_date(asof_str)
+        if value:
+            return value
         d: datetime = asof - timedelta(days=1)
         while d.weekday() >= 5:
             d -= timedelta(days=1)

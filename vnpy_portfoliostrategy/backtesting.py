@@ -33,28 +33,11 @@ INTERVAL_DELTA_MAP: dict[Interval, timedelta] = {
     Interval.DAILY: timedelta(days=1),
 }
 
-# xtquant 代码后缀 -> vnpy Exchange.value（与 NearMaSurgeStrategy 对齐）
-_XT_SUFFIX_EXCHANGE: dict[str, str] = {
-    ".SH": "SSE",
-    ".SZ": "SZSE",
-    ".BJ": "BSE",
-}
-
-
-def _xt_code_to_vt_symbol(code: str) -> str:
-    """000001.SZ → 000001.SZSE；无法识别返回空串。"""
-    text: str = str(code).strip()
-    for suffix, exchange in _XT_SUFFIX_EXCHANGE.items():
-        if text.endswith(suffix):
-            return f"{text[: -len(suffix)]}.{exchange}"
-    return ""
-
-
 class _BacktestMainEngine:
     """回测用空主引擎：满足策略侧 get_contract / get_engine 等只读调用。"""
 
     def __init__(self, sql_engine: Any = None) -> None:
-        # 注入实盘 SqlApp，供 NearMaSurgeStrategy.refresh_universe 查 stock_near_ma
+        # 注入实盘 SqlApp，供策略 get_day_subscribe_symbols / refresh_universe 等查库
         self._sql_engine: Any = sql_engine
 
     def get_contract(self, vt_symbol: str) -> Any:
@@ -279,48 +262,6 @@ class BacktestingEngine:
                 active.add(vt_symbol)
         return active
 
-    def _near_ma_pool_for_day(self, day: date) -> set[str]:
-        """会话日对应的选股池（取 stock_near_ma 中严格小于该日的最大 trade_date）。"""
-        strategy: StrategyTemplate | None = getattr(self, "strategy", None)
-        if strategy is None:
-            return set()
-        sector: str = str(getattr(strategy, "industry_name", "") or "").strip()
-        table: str = str(getattr(strategy, "TABLE_NAME", "") or "").strip()
-        if not sector or not table:
-            return set()
-        try:
-            from vnpy_sqlapp import APP_NAME as _SQLAPP_NAME
-        except Exception:  # noqa: BLE001
-            return set()
-        sql_engine = self.main_engine.get_engine(_SQLAPP_NAME)
-        if sql_engine is None:
-            return set()
-
-        asof: str = day.strftime("%Y%m%d")
-        try:
-            trade_date = sql_engine.scalar(
-                f"SELECT MAX(trade_date) FROM {table} "
-                f"WHERE sector_name = ? AND trade_date < ?",
-                (sector, asof),
-            )
-            if not trade_date:
-                return set()
-            rows: list[dict] = sql_engine.query_all(
-                f"SELECT code FROM {table} "
-                f"WHERE sector_name = ? AND trade_date = ?",
-                (sector, str(trade_date)),
-            )
-        except Exception as exc:  # noqa: BLE001
-            self.output(_("取当日选股池失败 {}：{}").format(asof, exc))
-            return set()
-
-        pool: set[str] = set()
-        for row in rows:
-            vt_symbol: str = _xt_code_to_vt_symbol(str(row.get("code", "")))
-            if vt_symbol:
-                pool.add(vt_symbol)
-        return pool
-
     def _load_symbol_day(self, vt_symbol: str, day: date) -> int:
         """加载某标的某一个自然日的行情到 history_data，返回根数。"""
         key: str = f"{vt_symbol}:{day.isoformat()}"
@@ -338,9 +279,16 @@ class BacktestingEngine:
         return len(data)
 
     def _prepare_day(self, day: date) -> list[datetime]:
-        """取一天行情：选股池 ∪ 当前订阅 ∪ 持仓；返回当日时间戳序列。"""
+        """取一天行情：当日应订阅 ∪ 当前订阅 ∪ 持仓；返回当日时间戳序列。"""
         self._day_loaded.clear()
-        symbols: set[str] = self._active_symbols() | self._near_ma_pool_for_day(day)
+        day_subs: set[str] = set()
+        getter = getattr(self.strategy, "get_day_subscribe_symbols", None)
+        if callable(getter):
+            try:
+                day_subs = set(getter(day) or ())
+            except Exception as exc:  # noqa: BLE001 - 预取失败不阻断当日回放
+                self.output(_("取当日订阅标的失败 {}：{}").format(day.isoformat(), exc))
+        symbols: set[str] = self._active_symbols() | day_subs
         if not symbols:
             # 无池时只用初始种子标的撑开时间轴，勿用动态膨胀后的全历史列表
             symbols = set(self._seed_symbols)
@@ -386,6 +334,45 @@ class BacktestingEngine:
         self.bars = {s: b for s, b in self.bars.items() if s in keep}
         self._day_loaded.clear()
 
+    def _fire_pre_bar_session_hooks(
+        self,
+        day: date,
+        day_dts: list[datetime],
+    ) -> None:
+        """在首根 bar 之前触发计划时刻更早的开/收盘钩子（如 09:15，首 bar 常为 09:31）。
+
+        无 K 线的交易日仍按钩子时刻依次触发，保证盘前/收盘逻辑可跑。
+        """
+        if not self.strategy.inited:
+            return
+        getter = getattr(self.strategy, "iter_session_hook_datetimes", None)
+        if not callable(getter):
+            return
+        first_dt: datetime | None = day_dts[0] if day_dts else None
+        for hook_dt in getter(day):
+            if first_dt is not None and hook_dt >= first_dt:
+                break
+            self.datetime = hook_dt
+            self.strategy.on_time()
+
+    def _fire_post_bar_session_hooks(
+        self,
+        day: date,
+        day_dts: list[datetime],
+    ) -> None:
+        """日末补触发晚于最后一根 bar 的钩子（如收盘 15:15，末 bar 常为 15:00）。"""
+        if not self.strategy.inited:
+            return
+        getter = getattr(self.strategy, "iter_session_hook_datetimes", None)
+        if not callable(getter):
+            return
+        last_dt: datetime | None = day_dts[-1] if day_dts else None
+        for hook_dt in getter(day):
+            if last_dt is not None and hook_dt <= last_dt:
+                continue
+            self.datetime = hook_dt
+            self.strategy.on_time()
+
     def run_backtesting(self) -> None:
         """按自然日：一天取数 → 按时间回放 → 释放，再下一天。"""
         # 阶段四：把回测情绪上下文同步到策略 context，供信号器经查找链解析。
@@ -413,8 +400,10 @@ class BacktestingEngine:
             self._rollover_t1_positions(day)
             try:
                 day_dts: list[datetime] = self._prepare_day(day)
+                self._fire_pre_bar_session_hooks(day, day_dts)
                 for dt in day_dts:
                     self.new_bars(dt)
+                self._fire_post_bar_session_hooks(day, day_dts)
             except Exception:
                 self.output(_("触发异常，回测终止"))
                 self.output(traceback.format_exc())
@@ -789,6 +778,10 @@ class BacktestingEngine:
         其它标的留在 history_data，等日切 subscribe 后再进推送集。
         """
         self.datetime = dt
+
+        # 开/收盘钩子：在本根 bar 撮合与 on_bars 之前，按回测时钟触发到期回调
+        if self.strategy.inited:
+            self.strategy.on_time()
 
         active: set[str] = set(self.strategy.vt_symbols)
         for vt_symbol, pos in self.strategy.pos_data.items():

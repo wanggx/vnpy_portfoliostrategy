@@ -3,6 +3,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from copy import copy
 from collections import defaultdict
+from collections.abc import Callable
+from datetime import date, datetime, time, timedelta
 from typing import Any, cast
 
 from vnpy.trader.constant import Interval, Direction, Offset
@@ -15,6 +17,10 @@ from .base import EngineType
 CONTEXT_FUND_FIELDS: tuple = (
     "balance", "available", "frozen", "deployed_cash", "market_value", "pnl"
 )
+
+# 交易日开/收盘默认锚点（A 股：集合竞价开始 / 收盘后清理窗口）
+TRADING_OPEN_TIME: time = time(9, 15)
+TRADING_CLOSE_TIME: time = time(15, 15)
 
 
 def _is_json_safe(value) -> bool:
@@ -190,6 +196,13 @@ class StrategyTemplate(ABC):
         self.inited: bool = False
         self.trading: bool = False
 
+        # 开/收盘时刻回调：默认 offset=0 → on_trading_open(09:15) / on_trading_close(15:15)。
+        # change_open / change_close 按秒偏移注册；同 offset 再注册则覆盖。
+        self._open_hooks: dict[int, Callable[[], None]] = {0: self.on_trading_open}
+        self._close_hooks: dict[int, Callable[[], None]] = {0: self.on_trading_close}
+        # 已成功触发：(YYYYMMDD, "open"|"close", offset_sec)
+        self._session_hook_fired: set[tuple[str, str, int]] = set()
+
         # 持仓数据字典
         self.pos_data: dict[str, int] = defaultdict(int)        # 实际持仓
         self.pos_price_data: dict[str, float] = {}              # 经纪商持仓均价
@@ -293,6 +306,94 @@ class StrategyTemplate(ABC):
     def on_stop(self) -> None:
         """策略停止回调"""
         return
+
+    def get_day_subscribe_symbols(self, day: date) -> set[str]:
+        """返回交易日 ``day`` 开盘时应订阅的标的集合（仅回测预取用）。
+
+        准确定义：
+        - 入参 ``day``：即将回放的那个交易日（自然日 date）。
+        - 返回值：该日 ``refresh_universe`` / 盘前订阅逻辑会订上的 vt_symbol 集合
+          （动态选股即「当日选股池」）。
+        - 不含持仓、不含仅因昨日残留而仍订着的标的；这两类由引擎用
+          「当前订阅 ∪ 持仓」另行合并后再加载 K 线。
+        - 默认空集：固定 ``vt_symbols`` 的策略不必重写。
+        - 实盘不调用；实盘仍走 ``subscribe_symbols`` / ``refresh_universe``。
+        """
+        return set()
+
+    def change_open(self, offset: int, callback: Callable[[], None]) -> None:
+        """相对开盘锚点 ``TRADING_OPEN_TIME``（09:15）注册回调，偏移单位为秒。
+
+        未调用时默认 ``offset=0`` → ``on_trading_open``。同 ``offset`` 再注册则覆盖。
+        负值表示开盘前（如 ``-600`` → 09:05），正值表示开盘后。
+        """
+        self._open_hooks[int(offset)] = callback
+
+    def change_close(self, offset: int, callback: Callable[[], None]) -> None:
+        """相对收盘锚点 ``TRADING_CLOSE_TIME``（15:15）注册回调，偏移单位为秒。
+
+        未调用时默认 ``offset=0`` → ``on_trading_close``。同 ``offset`` 再注册则覆盖。
+        """
+        self._close_hooks[int(offset)] = callback
+
+    def on_trading_open(self) -> None:
+        """默认开盘回调（09:15）。未 ``change_open(0, ...)`` 时由 ``on_time`` 触发。"""
+        return
+
+    def on_trading_close(self) -> None:
+        """默认收盘回调（15:15）。未 ``change_close(0, ...)`` 时由 ``on_time`` 触发。"""
+        return
+
+    def on_time(self) -> None:
+        """时钟回调：实盘由 ``EVENT_TIMER`` 约每秒调用；回测由引擎推进时间时调用。"""
+        self._fire_due_session_hooks()
+
+    def iter_session_hook_datetimes(self, day: date) -> list[datetime]:
+        """返回 ``day`` 上全部已注册开/收盘钩子的计划时刻（已排序）。"""
+        times: list[datetime] = []
+        for offset in self._open_hooks:
+            times.append(self._session_anchor_datetime(day, TRADING_OPEN_TIME, int(offset)))
+        for offset in self._close_hooks:
+            times.append(self._session_anchor_datetime(day, TRADING_CLOSE_TIME, int(offset)))
+        return sorted(times)
+
+    def _session_now(self) -> datetime:
+        """策略时钟：回测用引擎 ``datetime``，实盘用墙钟。"""
+        dt = getattr(self.strategy_engine, "datetime", None)
+        return dt if isinstance(dt, datetime) else datetime.now()
+
+    def _session_anchor_datetime(
+        self,
+        day: date,
+        anchor: time,
+        offset_sec: int,
+    ) -> datetime:
+        """锚点时刻 + 秒偏移；若当前时钟带时区则对齐时区。"""
+        scheduled: datetime = datetime.combine(day, anchor) + timedelta(seconds=offset_sec)
+        now: datetime = self._session_now()
+        if now.tzinfo is not None and scheduled.tzinfo is None:
+            scheduled = scheduled.replace(tzinfo=now.tzinfo)
+        return scheduled
+
+    def _fire_due_session_hooks(self) -> None:
+        """触发所有 ``计划时刻 <= 当前时钟`` 且本日尚未成功执行过的开/收盘钩子。"""
+        now: datetime = self._session_now()
+        day_key: str = now.strftime("%Y%m%d")
+        day: date = now.date()
+
+        for kind, hooks, anchor in (
+            ("open", self._open_hooks, TRADING_OPEN_TIME),
+            ("close", self._close_hooks, TRADING_CLOSE_TIME),
+        ):
+            for offset, callback in list(hooks.items()):
+                key: tuple[str, str, int] = (day_key, kind, int(offset))
+                if key in self._session_hook_fired:
+                    continue
+                scheduled: datetime = self._session_anchor_datetime(day, anchor, int(offset))
+                if now < scheduled:
+                    continue
+                callback()
+                self._session_hook_fired.add(key)
 
     def on_tick(self, tick: TickData) -> None:
         """行情推送回调"""
