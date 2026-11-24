@@ -89,8 +89,11 @@ def test_iter_session_hook_datetimes_sorted() -> None:
 
 
 def test_backtest_pre_and_post_bar_session_hooks() -> None:
-    from vnpy_portfoliostrategy.backtesting import BacktestingEngine
+    from zoneinfo import ZoneInfo
+
     from vnpy.trader.constant import Interval
+    from vnpy.trader.database import DB_TZ
+    from vnpy_portfoliostrategy.backtesting import BacktestingEngine
 
     engine = BacktestingEngine()
     engine.set_parameters(
@@ -112,10 +115,14 @@ def test_backtest_pre_and_post_bar_session_hooks() -> None:
     engine.strategy = strategy
 
     day = date(2024, 1, 2)
-    day_dts = [datetime(2024, 1, 2, 9, 31), datetime(2024, 1, 2, 15, 0)]
+    # 与 DuckDB 行情一致：bar 时点带 DB_TZ，钩子原为 naive，应对齐后可比较
+    tz = DB_TZ if isinstance(DB_TZ, ZoneInfo) else ZoneInfo("Asia/Shanghai")
+    day_dts = [
+        datetime(2024, 1, 2, 9, 31, tzinfo=tz),
+        datetime(2024, 1, 2, 15, 0, tzinfo=tz),
+    ]
     engine._fire_pre_bar_session_hooks(day, day_dts)
     engine._fire_post_bar_session_hooks(day, day_dts)
-    assert fired == [
-        ("open", datetime(2024, 1, 2, 9, 15)),
-        ("close", datetime(2024, 1, 2, 15, 15)),
-    ]
+    assert [kind for kind, _ in fired] == ["open", "close"]
+    assert fired[0][1] == datetime(2024, 1, 2, 9, 15, tzinfo=tz)
+    assert fired[1][1] == datetime(2024, 1, 2, 15, 15, tzinfo=tz)

@@ -12,7 +12,7 @@ from collections.abc import Callable
 from typing import Any
 
 from vnpy.trader.constant import Direction, Offset, Interval, Status
-from vnpy.trader.database import get_database, BaseDatabase
+from vnpy.trader.database import DB_TZ, get_database, BaseDatabase
 from vnpy.trader.object import OrderData, TradeData, BarData
 from vnpy.trader.utility import round_to, extract_vt_symbol
 from vnpy.trader.optimize import (
@@ -332,6 +332,20 @@ class BacktestingEngine:
         self.bars = {s: b for s, b in self.bars.items() if s in keep}
         self._day_loaded.clear()
 
+    @staticmethod
+    def _align_dt_tz(dt: datetime, ref: datetime | None) -> datetime:
+        """把 ``dt`` 的时区对齐到 ``ref``（或默认 ``DB_TZ``），避免 naive/aware 比较报错。
+
+        DuckDB 行情通常带 ``DB_TZ``；会话钩子由 ``date+time`` 拼出时默认 naive。
+        """
+        if ref is not None and ref.tzinfo is not None:
+            if dt.tzinfo is None:
+                return dt.replace(tzinfo=ref.tzinfo)
+            return dt
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=DB_TZ)
+        return dt
+
     def _fire_pre_bar_session_hooks(
         self,
         day: date,
@@ -345,6 +359,7 @@ class BacktestingEngine:
             return
         first_dt: datetime | None = day_dts[0] if day_dts else None
         for hook_dt in self.strategy.iter_session_hook_datetimes(day):
+            hook_dt = self._align_dt_tz(hook_dt, first_dt)
             if first_dt is not None and hook_dt >= first_dt:
                 break
             self.datetime = hook_dt
@@ -360,6 +375,7 @@ class BacktestingEngine:
             return
         last_dt: datetime | None = day_dts[-1] if day_dts else None
         for hook_dt in self.strategy.iter_session_hook_datetimes(day):
+            hook_dt = self._align_dt_tz(hook_dt, last_dt)
             if last_dt is not None and hook_dt <= last_dt:
                 continue
             self.datetime = hook_dt
@@ -374,6 +390,11 @@ class BacktestingEngine:
         if not self.trading_days:
             self.output(_("无交易日，回测终止"))
             return
+
+        # 开盘前回放时钟落到首个交易日 00:00，避免 on_init/on_start 日志打出 1970-01-01
+        self.datetime = datetime.combine(
+            self.trading_days[0], time.min, tzinfo=DB_TZ
+        )
 
         self.strategy.on_init()
 
@@ -958,9 +979,23 @@ class BacktestingEngine:
         order.status = Status.CANCELLED
         self.strategy.update_order(order)
 
+    def _log_datetime(self) -> datetime:
+        """日志用时钟：行情未推进时用回测起点，避免默认 1970-01-01。"""
+        dt = self.datetime
+        if isinstance(dt, datetime) and dt.year > 1970:
+            return dt
+        start = getattr(self, "start", None)
+        if isinstance(start, datetime):
+            if start.tzinfo is None:
+                return start.replace(tzinfo=DB_TZ)
+            return start
+        if self.trading_days:
+            return datetime.combine(self.trading_days[0], time.min, tzinfo=DB_TZ)
+        return datetime.now(DB_TZ)
+
     def write_log(self, msg: str, strategy: StrategyTemplate | None = None) -> None:
         """输出日志"""
-        msg = f"{self.datetime}\t{msg}"
+        msg = f"{self._log_datetime()}\t{msg}"
         self.logs.append(msg)
 
     def send_notification(self, msg: str, strategy: StrategyTemplate | None = None) -> None:

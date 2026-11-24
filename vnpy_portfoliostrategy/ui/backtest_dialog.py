@@ -344,9 +344,9 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
         self.drawdown_plot: pg.PlotWidget = self._make_curve_plot()
         self._equity_curve: pg.PlotDataItem = self.equity_plot.plot(
             pen=pg.mkPen(_EQUITY_COLOR, width=2),
-            fillLevel=1.0,
+            fillLevel=0,
             brush=pg.mkBrush(79, 195, 247, 55),
-            name="策略净值",
+            name="资金(W)",
         )
         self._drawdown_curve: pg.PlotDataItem = self.drawdown_plot.plot(
             pen=pg.mkPen(_DRAWDOWN_COLOR, width=2),
@@ -354,10 +354,11 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
             brush=pg.mkBrush(255, 107, 107, 70),
             name="回撤",
         )
+        self.equity_plot.setLabel("left", "资金 (W)")
         self._equity_hover = _CurveHoverHelper(
             self.equity_plot,
-            value_name="净值",
-            value_fmt=lambda v: f"{v:.4f}",
+            value_name="资金",
+            value_fmt=lambda v: f"{v:.2f}W",
             color=_EQUITY_COLOR,
             parent=self,
         )
@@ -373,7 +374,7 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
         )
         chart_split.setHandleWidth(1)
         chart_split.setStyleSheet(_SPLITTER_STYLE)
-        chart_split.addWidget(self._wrap_plot("资金曲线", self.equity_plot))
+        chart_split.addWidget(self._wrap_plot("资金曲线（W=万元）", self.equity_plot))
         chart_split.addWidget(self._wrap_plot("回撤曲线", self.drawdown_plot))
         chart_split.setChildrenCollapsible(False)
         chart_split.setStretchFactor(0, 1)
@@ -1071,7 +1072,7 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
         label.setStyleSheet(f"{_KPI_VALUE_STYLE} color: {_KPI_FLAT};")
 
     def _render_charts(self, df: Any) -> None:
-        """刷新资金曲线（净值）与回撤曲线（ddpercent）。"""
+        """刷新资金曲线（万元）与回撤曲线（ddpercent）。"""
         if df is None or getattr(df, "empty", True):
             self._equity_curve.setData([], [])
             self._drawdown_curve.setData([], [])
@@ -1095,8 +1096,9 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
         if self._engine is not None and getattr(self._engine, "capital", 0):
             capital = float(self._engine.capital) or 1.0
 
+        # 资金曲线：余额 ÷ 10000，纵轴单位 W（万元）；例 1000000 元 → 100W
         if "balance" in df.columns:
-            equity = (df["balance"].astype(float) / capital).tolist()
+            equity = (df["balance"].astype(float) / 10_000.0).tolist()
         else:
             equity = []
 
@@ -1107,11 +1109,11 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
         else:
             drawdown = []
 
+        self.equity_plot.setLabel("left", "资金 (W)")
         if equity and len(equity) == len(xs):
-            # 填充到序列最低点，避免净值从 0 起填整幅
+            # 填充到序列最低点，避免从 0 起填整幅
             self._equity_curve.setFillLevel(min(equity))
             self._equity_curve.setData(xs, equity)
-            self.equity_plot.setLabel("left", "净值")
             self._equity_hover.set_data(xs, equity)
         else:
             self._equity_curve.setData([], [])

@@ -368,11 +368,13 @@ class StrategyTemplate(ABC):
         anchor: time,
         offset_sec: int,
     ) -> datetime:
-        """锚点时刻 + 秒偏移；若当前时钟带时区则对齐时区。"""
+        """锚点时刻 + 秒偏移；与当前策略时钟的 tzinfo 对齐，避免 naive/aware 混比。"""
         scheduled: datetime = datetime.combine(day, anchor) + timedelta(seconds=offset_sec)
         now: datetime = self._session_now()
         if now.tzinfo is not None and scheduled.tzinfo is None:
             scheduled = scheduled.replace(tzinfo=now.tzinfo)
+        elif now.tzinfo is None and scheduled.tzinfo is not None:
+            scheduled = scheduled.replace(tzinfo=None)
         return scheduled
 
     def _fire_due_session_hooks(self) -> None:
@@ -390,6 +392,11 @@ class StrategyTemplate(ABC):
                 if key in self._session_hook_fired:
                     continue
                 scheduled: datetime = self._session_anchor_datetime(day, anchor, int(offset))
+                # 双保险：时钟与计划时刻一侧带时区时再对齐一次
+                if now.tzinfo is not None and scheduled.tzinfo is None:
+                    scheduled = scheduled.replace(tzinfo=now.tzinfo)
+                elif now.tzinfo is None and scheduled.tzinfo is not None:
+                    now = now.replace(tzinfo=scheduled.tzinfo)
                 if now < scheduled:
                     continue
                 callback()
