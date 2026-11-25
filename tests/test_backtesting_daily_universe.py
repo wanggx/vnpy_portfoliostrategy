@@ -51,7 +51,6 @@ def _engine(*, seeds: list[str] | None = None) -> BacktestingEngine:
         td_pos_data={},
         sell_frozen_data={},
         t1=False,
-        get_day_subscribe_symbols=lambda day: set(),
     )
     return engine
 
@@ -78,7 +77,6 @@ def test_prepare_day_empty_pool_uses_seed_not_grown_list(monkeypatch) -> None:
         return 0
 
     monkeypatch.setattr(engine, "_active_symbols", lambda: set())
-    engine.strategy.get_day_subscribe_symbols = lambda day: set()
     monkeypatch.setattr(engine, "_load_symbol_day", fake_load)
     engine.output = lambda msg: None
 
@@ -86,7 +84,7 @@ def test_prepare_day_empty_pool_uses_seed_not_grown_list(monkeypatch) -> None:
     assert loaded == ["600000.SSE"]
 
 
-def test_prepare_day_loads_day_subscribe_symbols(monkeypatch) -> None:
+def test_prepare_day_loads_active_symbols(monkeypatch) -> None:
     engine = _engine(seeds=["600000.SSE"])
     loaded: list[str] = []
 
@@ -94,9 +92,8 @@ def test_prepare_day_loads_day_subscribe_symbols(monkeypatch) -> None:
         loaded.append(vt_symbol)
         return 0
 
-    monkeypatch.setattr(engine, "_active_symbols", lambda: set())
-    engine.strategy.get_day_subscribe_symbols = (
-        lambda day: {"000001.SZSE", "000002.SZSE"}
+    monkeypatch.setattr(
+        engine, "_active_symbols", lambda: {"000001.SZSE", "000002.SZSE"}
     )
     monkeypatch.setattr(engine, "_load_symbol_day", fake_load)
     engine.output = lambda msg: None

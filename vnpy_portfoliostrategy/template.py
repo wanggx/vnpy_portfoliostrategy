@@ -307,20 +307,6 @@ class StrategyTemplate(ABC):
         """策略停止回调"""
         return
 
-    def get_day_subscribe_symbols(self, day: date) -> set[str]:
-        """返回交易日 ``day`` 开盘时应订阅的标的集合（仅回测预取用）。
-
-        准确定义：
-        - 入参 ``day``：即将回放的那个交易日（自然日 date）。
-        - 返回值：该日 ``refresh_universe`` / 盘前订阅逻辑会订上的 vt_symbol 集合
-          （动态选股即「当日选股池」）。
-        - 不含持仓、不含仅因昨日残留而仍订着的标的；这两类由引擎用
-          「当前订阅 ∪ 持仓」另行合并后再加载 K 线。
-        - 默认空集：固定 ``vt_symbols`` 的策略不必重写。
-        - 实盘不调用；实盘仍走 ``subscribe_symbols`` / ``refresh_universe``。
-        """
-        return set()
-
     def change_open(self, offset: int, callback: Callable[[], None]) -> None:
         """相对开盘锚点 ``TRADING_OPEN_TIME``（09:15）注册回调，偏移单位为秒。
 

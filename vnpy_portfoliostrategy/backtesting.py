@@ -279,14 +279,12 @@ class BacktestingEngine:
         return len(data)
 
     def _prepare_day(self, day: date) -> list[datetime]:
-        """取一天行情：当日应订阅 ∪ 当前订阅 ∪ 持仓；返回当日时间戳序列。"""
+        """取一天行情：当前订阅 ∪ 持仓；返回当日时间戳序列。
+
+        日切后的新标的由开盘钩子里的 ``subscribe_symbols`` 按需补载。
+        """
         self._day_loaded.clear()
-        day_subs: set[str] = set()
-        try:
-            day_subs = set(self.strategy.get_day_subscribe_symbols(day) or ())
-        except Exception as exc:  # noqa: BLE001 - 预取失败不阻断当日回放
-            self.output(_("取当日订阅标的失败 {}：{}").format(day.isoformat(), exc))
-        symbols: set[str] = self._active_symbols() | day_subs
+        symbols: set[str] = self._active_symbols()
         if not symbols:
             # 无池时只用初始种子标的撑开时间轴，勿用动态膨胀后的全历史列表
             symbols = set(self._seed_symbols)

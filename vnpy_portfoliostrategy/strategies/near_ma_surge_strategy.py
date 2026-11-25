@@ -1,4 +1,4 @@
-from datetime import date, datetime, time, timedelta
+from datetime import datetime, time, timedelta
 
 import numpy as np
 
@@ -656,10 +656,6 @@ class NearMaSurgeStrategy(StrategyTemplate):
             f"开平 {offset} 价格 {order.price:.2f} 委托 {order.volume} 成交 {order.traded}"
         )
 
-    def get_day_subscribe_symbols(self, day: date) -> set[str]:
-        """回测预取：``day`` 对应选股池（前一选股日成分），不含持仓。"""
-        return self._pool_vt_symbols_for_asof(day)
-
     def refresh_universe(self) -> None:
         """每日刷新标的池：按前一交易日查库取当日成分 → 订阅新标的 → 退订不在池中且无持仓的旧标的
 
@@ -909,32 +905,10 @@ class NearMaSurgeStrategy(StrategyTemplate):
         )
         return list(sql_engine.query_all(sql) or [])
 
-    def _pool_vt_symbols_for_asof(self, asof: date | datetime) -> set[str]:
-        """会话日 asof 对应选股池（前一选股日成分）的 vt_symbol 集合。"""
-        if isinstance(asof, datetime):
-            asof_str: str = asof.strftime("%Y%m%d")
-        else:
-            asof_str = asof.strftime("%Y%m%d")
-        trade_date: str = self._resolve_pool_trade_date(asof_str)
-        if not trade_date:
-            return set()
-        try:
-            rows: list[dict] = self._load_pool_rows(trade_date)
-        except Exception as exc:  # noqa: BLE001
-            self.write_log(f"取选股池失败 asof={asof_str}：{exc}")
-            return set()
-        pool: set[str] = set()
-        for row in rows:
-            vt_symbol: str = self._code_to_vt_symbol(str(row.get("code", "")))
-            if vt_symbol:
-                pool.add(vt_symbol)
-        return pool
-
     def _previous_trade_date(self) -> str:
         """前一交易日（严格小于策略时钟「今天」、且限定本行业的最大选股日）。
 
-        与 ``get_day_subscribe_symbols`` / 回测预取同口径（按 sector_name 过滤）。
-        无引擎/无行时回退跳过周末。
+        按 ``sector_name`` 过滤；无引擎/无行时回退跳过周末。
         """
         asof: datetime = self._now()
         asof_str: str = asof.strftime("%Y%m%d")
