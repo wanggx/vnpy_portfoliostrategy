@@ -106,11 +106,6 @@ class NearMaSurgeStrategy(StrategyTemplate):
     # 追高上限：相对昨收涨幅达到/超过此值不再买入（卖出腾出资金后不追已涨高的票）
     max_day_gain_pct: float = 0.04
 
-    # 每日盘前刷新订阅标的池的固定时刻（09:15）
-    REFRESH_TIME: time = time(9, 15)
-    # 刷新查空后的重试间隔（秒）：只在拿到当日池后才记 last_refresh_date，
-    # 查空/异常时按此间隔重试，避免数据晚到就整天用不上的同时不刷库
-    REFRESH_RETRY_SEC: float = 60.0
     # 连续竞价开始时刻（09:30）；此前为集合竞价，波动大，不做买卖判定
     MARKET_OPEN_TIME: time = time(9, 30)
 
@@ -188,11 +183,8 @@ class NearMaSurgeStrategy(StrategyTemplate):
         self.target_symbols: dict[str, str] = {}
         # 当日标的池全行数据：vt_symbol -> row(dict)，保留库表所有列
         self.universe_data: dict[str, dict] = {}
-        # 最近一次**成功**刷新日期（YYYYMMDD），用于日切判断；查空/异常时不写，
-        # 由 last_refresh_attempt 节流重试
+        # 最近一次**成功**刷新日期（YYYYMMDD）；查空/异常时不写
         self.last_refresh_date: str = ""
-        # 最近一次刷新**尝试**时间（仅内存，不持久化）：查空后按 REFRESH_RETRY_SEC 重试
-        self.last_refresh_attempt: datetime | None = None
         # 累计触发拉升买入次数
         self.surge_count: int = 0
 
@@ -260,24 +252,11 @@ class NearMaSurgeStrategy(StrategyTemplate):
 
     def on_trading_open(self) -> None:
         """开盘锚点（09:15）：刷新当日标的池与布林上轨。"""
-        if self._refresh_allowed():
-            self.refresh_universe()
+        self.refresh_universe()
         today: str = self._now().strftime("%Y%m%d")
         if today != self.boll_date:
             self.boll_date = today
             self._refresh_boll_bands()
-
-    def on_time(self) -> None:
-        """时钟回调：先走模板开/收盘钩子；查空后按 ``REFRESH_RETRY_SEC`` 重试选股。"""
-        super().on_time()
-        now: datetime = self._now()
-        today: str = now.strftime("%Y%m%d")
-        if (
-            today != self.last_refresh_date
-            and now.time() >= self.REFRESH_TIME
-            and self._refresh_allowed()
-        ):
-            self.refresh_universe()
 
     def on_start(self) -> None:
         """策略启动回调"""
@@ -419,13 +398,6 @@ class NearMaSurgeStrategy(StrategyTemplate):
         self.max_profit_pct[vt_symbol] = profit_pct
         self._sync_tracking_state()
 
-    def _refresh_allowed(self) -> bool:
-        """刷新节流：查空/异常后按 ``REFRESH_RETRY_SEC`` 重试一次，避免每 tick 打数据库"""
-        if self.last_refresh_attempt is None:
-            return True
-        elapsed: float = (self._now() - self.last_refresh_attempt).total_seconds()
-        return elapsed >= self.REFRESH_RETRY_SEC
-
     def _is_trading_session(self, tick: TickData) -> bool:
         """是否处于连续竞价时段（09:30 起）
 
@@ -437,7 +409,7 @@ class NearMaSurgeStrategy(StrategyTemplate):
         """行情推送回调：信号分发 + 下单
 
         策略为协调器：转发行情给信号器、按 ``SignalResult`` 下单；日切选股 /
-        布林由 ``on_trading_open`` / ``on_time`` 负责，不在 tick 里重复日切。
+        布林由 ``on_trading_open`` 负责，不在 tick 里重复日切。
         """
         # 未启动（仅初始化 / 已停止）时不做买卖判定：send_order 在 trading=False 时
         # 直接返回空列表，若继续判定仍会写 entered / entry_prices 并推送"已买入"消息，
@@ -700,10 +672,6 @@ class NearMaSurgeStrategy(StrategyTemplate):
         if self._get_sql_engine() is None:
             return
 
-        # 记录本次尝试时间：查空/异常时不写 last_refresh_date，on_time 会按
-        # REFRESH_RETRY_SEC 节流重试（09:15 后数据才落地的场景）
-        self.last_refresh_attempt = self._now()
-
         # 取数日期：DB 数据按前一交易日生成，直接查前一交易日的行
         today: str = self._now().strftime("%Y%m%d")
         t_trade_date: datetime = self._now()
@@ -735,7 +703,6 @@ class NearMaSurgeStrategy(StrategyTemplate):
         if not rows:
             self.write_log(
                 f"前一交易日(trade_date={trade_date})行业“{self.industry_name}”无数据，维持现有订阅"
-                f"（{self.REFRESH_RETRY_SEC:.0f}s 后重试）"
             )
             # 池为空时回退到订阅集合，避免空池让全天买入判定静默短路
             self._fallback_pool_from_subscriptions()
@@ -797,7 +764,7 @@ class NearMaSurgeStrategy(StrategyTemplate):
         # 动态标的池变化后重新读取经纪商持仓，确保每个标的独立完成 T+1 同步。
         self.strategy_engine.init_t1_position(self)
 
-        # 只有成功拿到当日池才标记今天已刷新：查空/异常路径不写，留待节流重试
+        # 只有成功拿到当日池才标记今天已刷新：查空/异常路径不写
         self.last_refresh_date = today
 
         self.write_log(
