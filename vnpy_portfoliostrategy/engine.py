@@ -735,6 +735,11 @@ class StrategyEngine(BaseEngine):
                 strategy.context.extra_data.update(extra_data)
 
         # 订阅行情
+        total_subs: int = len(strategy.vt_symbols)
+        self.write_log(
+            _("{}开始订阅行情，共 {} 只").format(strategy_name, total_subs)
+        )
+        t_subs: datetime = datetime.now()
         for vt_symbol in strategy.vt_symbols:
             contract: ContractData | None = self.main_engine.get_contract(vt_symbol)
             if contract:
@@ -747,6 +752,13 @@ class StrategyEngine(BaseEngine):
                 self.main_engine.subscribe(req, contract.gateway_name)
             else:
                 self.write_log(_("行情订阅失败，找不到合约{}").format(vt_symbol), strategy)
+        self.write_log(
+            _("{}行情订阅结束，共 {} 只，总耗时 {:.2f}s").format(
+                strategy_name,
+                total_subs,
+                (datetime.now() - t_subs).total_seconds(),
+            )
+        )
 
         # T+1 模式：同步经纪商持仓的昨/今仓
         self.init_t1_position(strategy)
