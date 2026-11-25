@@ -65,17 +65,31 @@ def _check_buyable_context(s, vt_symbol: str, tick: TickData) -> bool:
     return True
 
 
-def _buy_result(s, tick: TickData, reason: str, gain: float) -> SignalResult:
+def _buy_result(
+    s,
+    tick: TickData,
+    reason: str,
+    gain: float,
+    *,
+    low_price: float = 0.0,
+    high_price: float = 0.0,
+) -> SignalResult:
     """构造买入意向结果（不含行业评级，由链次 SectorBuySubSignal 补）。"""
     buy_price: float = tick.last_price + s.price_add
+    if reason == "昨收" and tick.pre_close > 0:
+        head: str = f"昨收 {tick.pre_close:.2f} 涨幅 {gain * 100:.2f}%"
+    elif reason == "窗口" and low_price > 0 and high_price > 0:
+        head = (
+            f"窗口涨幅 {gain * 100:.2f}%"
+            f"（最低 {low_price:.2f}，最高 {high_price:.2f}）"
+        )
+    else:
+        head = f"{reason}涨幅 {gain * 100:.2f}%"
     return SignalResult(
         type=SignalType.BUY,
         volume=s.fixed_size,
         price=buy_price,
-        reason=(
-            f"{reason}涨幅 {gain * 100:.2f}% "
-            f"买入价格 {buy_price:.2f} 数量 {s.fixed_size}"
-        ),
+        reason=f"{head} 买入价格 {buy_price:.2f} 数量 {s.fixed_size}",
     )
 
 
@@ -108,13 +122,17 @@ class WindowSurgeSubSignal(SubSignal):
 
         # 窗口拉升：窗口内相对最低价涨幅 >= surge_pct
         window_gain: float | None = None
+        low_price: float = 0.0
         if (cutoff - self.window[0][0]).total_seconds() >= s.MIN_SURGE_SPAN:
-            low_price: float = min(price for _, price in self.window if price > 0)
+            low_price = min(price for _, price in self.window if price > 0)
             if low_price > 0:
                 window_gain = (tick.last_price - low_price) / low_price
 
         if window_gain is not None and window_gain >= s.surge_pct:
-            self._result = _buy_result(s, tick, "窗口", window_gain)
+            self._result = _buy_result(
+                s, tick, "窗口", window_gain,
+                low_price=low_price, high_price=tick.last_price,
+            )
         else:
             self._result = SignalResult()
         return self._result

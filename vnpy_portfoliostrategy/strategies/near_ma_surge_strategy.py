@@ -224,10 +224,12 @@ class NearMaSurgeStrategy(StrategyTemplate):
         # 盘中重启当天也会补算一次，不会整天没有上轨
         self.boll_date: str = ""
 
-        # 回测 on_bars→tick 用：昨收（当日首根前一交易日收盘）与上一根收盘
+        # 回测 on_bars→tick 用：昨收（优先日线上一交易日收盘）与上一根收盘
         self._bar_day: dict[str, str] = {}
         self._day_pre_close: dict[str, float] = {}
         self._last_bar_close: dict[str, float] = {}
+        # (vt_symbol, YYYYMMDD) → 日线昨收，避免每根 bar 重复查库
+        self._pre_close_cache: dict[tuple[str, str], float] = {}
 
     def _now(self) -> datetime:
         """策略时钟：回测用 ``strategy_engine.datetime``，实盘用墙钟。"""
@@ -567,12 +569,20 @@ class NearMaSurgeStrategy(StrategyTemplate):
             self.on_tick(tick)
 
     def _bar_to_tick(self, bar: BarData) -> TickData:
-        """Bar → 合成 Tick：last=收盘价；跨日时用上一交易日最后收盘作 pre_close。"""
+        """Bar → 合成 Tick：last=收盘价；跨日时用「上一交易日日线收盘」作 pre_close。
+
+        不能只用策略见过的上一根 1 分钟收盘：标的若中间几天未订阅，``_last_bar_close``
+        会停在更早交易日（如 12/29=28.42），把元旦后首日的昨收算错，进而让
+        「昨收涨幅 / max_day_gain」失真。
+        """
         vt_symbol: str = bar.vt_symbol
         day: str = bar.datetime.strftime("%Y%m%d")
         if self._bar_day.get(vt_symbol) != day:
-            if vt_symbol in self._last_bar_close:
-                self._day_pre_close[vt_symbol] = self._last_bar_close[vt_symbol]
+            pre_close: float = self._resolve_pre_close(vt_symbol, bar.datetime)
+            if pre_close <= 0 and vt_symbol in self._last_bar_close:
+                pre_close = self._last_bar_close[vt_symbol]
+            if pre_close > 0:
+                self._day_pre_close[vt_symbol] = pre_close
             self._bar_day[vt_symbol] = day
 
         tick: TickData = TickData(
@@ -592,6 +602,34 @@ class NearMaSurgeStrategy(StrategyTemplate):
         )
         self._last_bar_close[vt_symbol] = bar.close_price
         return tick
+
+    def _resolve_pre_close(self, vt_symbol: str, dt: datetime) -> float:
+        """查日线上一交易日收盘价；失败返回 0。"""
+        day_key: str = dt.strftime("%Y%m%d")
+        cache_key: tuple[str, str] = (vt_symbol, day_key)
+        cached: float | None = self._pre_close_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        end_dt: datetime = (dt - timedelta(days=1)).replace(
+            hour=23, minute=59, second=59, microsecond=0
+        )
+        start_dt: datetime = (dt - timedelta(days=15)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        pre: float = 0.0
+        try:
+            symbol, exchange = extract_vt_symbol(vt_symbol)
+            bars: list[BarData] = self.strategy_engine.query_bar_from_datafeed(
+                symbol, exchange, Interval.DAILY, start_dt, end_dt
+            )
+            if bars and bars[-1].close_price > 0:
+                pre = float(bars[-1].close_price)
+        except Exception:  # noqa: BLE001 - 昨收查不到时由调用方回退
+            pre = 0.0
+
+        self._pre_close_cache[cache_key] = pre
+        return pre
 
     def update_trade(self, trade: TradeData) -> None:
         """成交数据更新：维护开仓价，平仓后清理止盈追踪，推送企业微信通知"""

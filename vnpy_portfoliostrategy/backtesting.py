@@ -898,6 +898,7 @@ class BacktestingEngine:
                 volume=order.volume,
                 datetime=self.datetime,
                 gateway_name=self.gateway_name,
+                mark=order.mark,
             )
 
             self.strategy.update_trade(trade)

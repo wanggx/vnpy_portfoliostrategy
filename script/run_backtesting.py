@@ -106,6 +106,7 @@ def run_backtesting() -> None:
             "offset": trade.offset.value,
             "price": trade.price,
             "volume": trade.volume,
+            "mark": getattr(trade, "mark", "") or "",
         }
         for trade in engine.get_all_trades()
     ])

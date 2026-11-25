@@ -1133,9 +1133,9 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
         self.detail_table.setRowCount(0)
         self.detail_table.setColumnCount(0)
         if row == 0:  # 成交明细
-            self.detail_table.setColumnCount(6)
+            self.detail_table.setColumnCount(7)
             self.detail_table.setHorizontalHeaderLabels(
-                ["成交时间", "标的", "方向", "数量", "价格", "成交金额"]
+                ["成交时间", "标的", "方向", "数量", "价格", "成交金额", "成交原因"]
             )
             trades = getattr(self, "_trades", {}) or {}
             if not trades:
@@ -1153,18 +1153,21 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
                 else:
                     dt_text = str(dt)[:19]
                 amount = float(t.volume) * float(t.price)
+                reason = getattr(t, "mark", "") or ""
                 self.detail_table.setItem(r, 0, QtWidgets.QTableWidgetItem(dt_text))
                 self.detail_table.setItem(r, 1, QtWidgets.QTableWidgetItem(t.vt_symbol))
                 self.detail_table.setItem(r, 2, QtWidgets.QTableWidgetItem(str(t.direction.value)))
                 self.detail_table.setItem(r, 3, QtWidgets.QTableWidgetItem(str(t.volume)))
                 self.detail_table.setItem(r, 4, QtWidgets.QTableWidgetItem(f"{float(t.price):.2f}"))
                 self.detail_table.setItem(r, 5, QtWidgets.QTableWidgetItem(f"{amount:.2f}"))
+                self.detail_table.setItem(r, 6, QtWidgets.QTableWidgetItem(reason))
             self.detail_table.resizeColumnToContents(0)
             self.detail_table.resizeColumnToContents(1)
             # 标的列默认再放宽一点，避免 600259.SSE 被截断
             self.detail_table.setColumnWidth(
                 1, max(140, self.detail_table.columnWidth(1) + 24)
             )
+            self.detail_table.resizeColumnToContents(6)
         elif row == 1:  # 每日收益
             self.detail_table.setColumnCount(4)
             self.detail_table.setHorizontalHeaderLabels(
@@ -1238,7 +1241,12 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
                 f.write(f"{k}: {v}\n")
             f.write("\n=== 成交 ===\n")
             for t in self._engine.trades.values():
-                f.write(f"{t.datetime} {t.vt_symbol} {t.direction.value} {t.volume}@{t.price}\n")
+                reason = getattr(t, "mark", "") or ""
+                reason_part = f" | {reason}" if reason else ""
+                f.write(
+                    f"{t.datetime} {t.vt_symbol} {t.direction.value} "
+                    f"{t.volume}@{t.price}{reason_part}\n"
+                )
         QtWidgets.QMessageBox.information(self, "导出", f"报告已导出到 {path}")
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:  # type: ignore[override]
