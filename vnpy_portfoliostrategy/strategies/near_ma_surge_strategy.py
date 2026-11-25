@@ -36,7 +36,8 @@ class NearMaSurgeStrategy(StrategyTemplate):
     每日盘前从 SqlApp 的 ``stock_near_ma`` 表按行业名取当日成分股，订阅行情；
     09:15 刷新标的池，09:30 连续竞价开始后才开始买卖判定与拉升检测；
     退订不在当日池中且无持仓的旧标的；在无持仓标的上用 tick 实时检测「快速拉升」
-    （窗口内涨幅或相对昨收涨幅 >= surge_pct），命中即开 fixed_size 股固定仓位并持有。
+    （窗口内涨幅或相对昨收涨幅 >= surge_pct），命中即开 fixed_size 股固定仓位并持有；
+    相对昨收涨幅达到 ``max_day_gain_pct``（默认 4%）则不再买入，避免卖出腾资后追高。
 
     卖出信号由两类信号器组合，情绪卖出优先：行业情绪卖出信号在收益低于 3%（含亏损）
     且所属行业评级转为中性以下（偏弱/极弱）时主动离场全清，不等价格止损（弱市里亏
@@ -102,6 +103,8 @@ class NearMaSurgeStrategy(StrategyTemplate):
     surge_pct: float = 0.03
     surge_window: int = 300        # 拉升检测时间窗口（秒），默认 5 分钟
     MIN_SURGE_SPAN: int = 180      # 窗口至少覆盖 3 分钟才判定拉升
+    # 追高上限：相对昨收涨幅达到/超过此值不再买入（卖出腾出资金后不追已涨高的票）
+    max_day_gain_pct: float = 0.04
 
     # 每日盘前刷新订阅标的池的固定时刻（09:15）
     REFRESH_TIME: time = time(9, 15)
@@ -153,6 +156,7 @@ class NearMaSurgeStrategy(StrategyTemplate):
         "max_cash",
         "surge_pct",
         "surge_window",
+        "max_day_gain_pct",
         "half_profit_pct",
         "clear_profit_pct",
         "boll_window",

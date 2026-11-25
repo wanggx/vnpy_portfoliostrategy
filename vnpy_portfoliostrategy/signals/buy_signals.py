@@ -41,6 +41,9 @@ if TYPE_CHECKING:
 def _check_buyable_context(s, vt_symbol: str, tick: TickData) -> bool:
     """买入检测公共前置：当日池内、未 entered、价格有效、不在离场冷却期才允许检测。
 
+    ``max_day_gain_pct > 0`` 时，相对昨收涨幅达到/超过该上限也不买
+    （卖出腾出资金后避免追已经涨高的票）。
+
     返回 True 表示可继续检测；False 表示不满足前置（子信号应返回 NONE）。
     抽出为公共函数，供窗口拉升与昨收涨幅两个子信号复用，避免重复。
     """
@@ -54,6 +57,11 @@ def _check_buyable_context(s, vt_symbol: str, tick: TickData) -> bool:
     # 亏损离场还额外锁 COOLDOWN_DAYS 个自然日
     if s.is_buy_cooldown(vt_symbol, tick.datetime.strftime("%Y%m%d")):
         return False
+    # 追高上限：相对昨收已涨够多则不再进（窗口拉升命中也拦）
+    if s.max_day_gain_pct > 0 and tick.pre_close > 0:
+        day_gain: float = (tick.last_price - tick.pre_close) / tick.pre_close
+        if day_gain >= s.max_day_gain_pct:
+            return False
     return True
 
 
