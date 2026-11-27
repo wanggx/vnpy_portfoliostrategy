@@ -26,8 +26,8 @@ from typing import TYPE_CHECKING
 
 from vnpy.trader.object import BarData, TickData
 
-from .base import SignalAggregator, SignalResult, SignalType, SubSignal
-from .sentiment_signals import (
+from vnpy_portfoliostrategy.signals.base import SignalAggregator, SignalResult, SignalType, SubSignal
+from vnpy_portfoliostrategy.signals.sentiment_signals import (
     SectorBuyResult,
     SectorBuySignal,
     format_market_context,
