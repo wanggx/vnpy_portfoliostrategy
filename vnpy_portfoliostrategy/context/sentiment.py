@@ -139,12 +139,10 @@ class ReplaySentimentContext:
         return self._reader.get_sector_sentiment(self._clock, sector_name)
 
     def get_stock_sector(self, symbol: str) -> SectorState | None:
-        """按当前回测时钟取该标的所属行业情绪。"""
+        """按当前回测时钟取该标的所属行业情绪（只读，不因 stale 清空）。"""
         if self._clock is None:
             return None
         if self._engine is not None:
             return self._engine.get_stock_sector(symbol)
         snap = self.get_at(self._clock)
-        if not snap.available:
-            return None
         return snap.get_stock_sector(symbol)
