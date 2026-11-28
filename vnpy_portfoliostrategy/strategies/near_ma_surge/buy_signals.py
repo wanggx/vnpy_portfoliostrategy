@@ -389,6 +389,11 @@ class CashGateSubSignal(SubSignal):
             return self._result
 
         s = self.strategy
+        # 回测不看策略资金上限，交给引擎按初始资金收单或拒单
+        if not s.uses_own_cash_limit():
+            self._result = prev
+            return self._result
+
         s.context.refresh()
         deployed: float = s.context.deployed_cash
         needed: float = prev.price * prev.volume

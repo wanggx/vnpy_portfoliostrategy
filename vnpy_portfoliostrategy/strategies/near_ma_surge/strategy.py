@@ -59,7 +59,8 @@ class NearMaSurgeStrategy(StrategyTemplate):
     读 DuckDB）；前一交易日由策略查 ``stock_near_ma``；回测用引擎时钟
     ``strategy_engine.datetime``。
 
-    资金约束：本策略**总占用资金**（持仓成本 + 在途买单）不超过 ``max_cash`` 元上限，
+    资金约束：实盘总占用资金（持仓成本 + 在途买单）不超过 ``max_cash`` 元上限。
+    回测不使用这个上限，买单是否成交由回测引擎按初始资金决定。
     单笔买入仍是 ``fixed_size`` 股，不按单笔金额限制。资金校验由买入链尾的
     ``CashGateSubSignal`` 完成（刷新 ``context.deployed_cash`` = 持仓成本 + 在途买单，
     超上限则否定买入并推企微提示）。资金不足**不写 ``entered``**（不足 ≠ 已买入，后续
@@ -86,8 +87,7 @@ class NearMaSurgeStrategy(StrategyTemplate):
     # 交易参数
     fixed_size: int = 500
     price_add: float = 0.05
-    # 资金约束：本策略总占用资金上限（元）= 持仓成本 + 在途买单；单笔买入仍是
-    # fixed_size 股，不按单笔金额限制。超出上限时跳过本次买入。
+    # 实盘总占用上限（元）。回测不使用，由引擎初始资金约束。
     max_cash: float = 100000.0
     # T+1 开关（A 股现货 True：仅可卖昨仓；期货 False：T+0）
     t1: bool = True
@@ -472,7 +472,13 @@ class NearMaSurgeStrategy(StrategyTemplate):
                 self.entered.add(vt_symbol)
                 return
 
-            self.buy(vt_symbol, result.price, result.volume, mark=result.reason)
+            # 现金不足或委托被拒时返回空列表。未发出委托不算已买入，不写 entered，
+            # 之后还能再买。
+            vt_orderids = self.buy(
+                vt_symbol, result.price, result.volume, mark=result.reason
+            )
+            if not vt_orderids:
+                return
             self.entered.add(vt_symbol)
             self.surge_count += 1
 

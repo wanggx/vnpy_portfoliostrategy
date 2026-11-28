@@ -1217,7 +1217,12 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
         if self._engine is None:
             return
         from vnpy.trader.utility import get_file_path
-        path = get_file_path("backtest_report.txt")
+        stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        name = "".join(
+            ch if ch not in '<>:"/\\|?*' and ord(ch) >= 32 else "_"
+            for ch in self.strategy_name
+        ).strip(" .") or "strategy"
+        path = get_file_path(f"{name}_backtest_report_{stamp}.txt")
         stats = self._engine.calculate_statistics(output=False) if self._status == BacktestStatus.COMPLETED else {}
         with open(str(path), "w", encoding="utf-8") as f:
             f.write(f"策略：{self.strategy_name}（{self.strategy_class_name}）\n")

@@ -75,6 +75,11 @@ class BacktestingEngine:
         self.priceticks: dict[str, float]
 
         self.capital: float = 1_000_000
+        # 可用现金（不含冻结）。初始等于 capital；买单按名义本金+费用冻结，
+        # 卖出成交后再加回。与策略参数无关，任何策略都走这里。
+        self.cash: float = self.capital
+        self._frozen_cash: dict[str, float] = {}
+        self._cash_reject_logged: set[str] = set()
         self.risk_free: float = 0
         self.annual_days: int = 240
 
@@ -131,6 +136,9 @@ class BacktestingEngine:
         self.trading_days.clear()
         self._day_loaded.clear()
         self._t1_trading_date = None
+        self.cash = float(self.capital)
+        self._frozen_cash.clear()
+        self._cash_reject_logged.clear()
 
     def set_parameters(
         self,
@@ -164,6 +172,9 @@ class BacktestingEngine:
             self.end = end.replace(hour=23, minute=59, second=59)
 
         self.capital = capital
+        self.cash = float(capital)
+        self._frozen_cash.clear()
+        self._cash_reject_logged.clear()
         self.risk_free = risk_free
         self.annual_days = annual_days
 
@@ -901,6 +912,7 @@ class BacktestingEngine:
                 mark=order.mark,
             )
 
+            self._settle_trade_cash(order, trade)
             self.strategy.update_trade(trade)
             self.trades[trade.vt_tradeid] = trade
 
@@ -929,6 +941,65 @@ class BacktestingEngine:
         )
         return load_bar_data(f"{symbol}.{ex.value}", interval, start, end)
 
+    @staticmethod
+    def _reserves_cash(direction: Direction, offset: Offset) -> bool:
+        """买入开仓占用现金。卖出、开空、买平不在这里占用（现货口径，不含期货保证金）。"""
+        return direction == Direction.LONG and offset == Offset.OPEN
+
+    @staticmethod
+    def _releases_cash(direction: Direction, offset: Offset) -> bool:
+        """卖出平仓把回款加回现金。"""
+        return direction == Direction.SHORT and offset == Offset.CLOSE
+
+    def _contract_size(self, vt_symbol: str) -> float:
+        """合约乘数；股票为 1。"""
+        return float(self.sizes.get(vt_symbol, 1.0) or 1.0)
+
+    def _trade_fee(self, vt_symbol: str, turnover: float, volume: float) -> float:
+        """手续费 + 滑点，与每日盈亏里的口径一致。"""
+        rate = float(self.rates.get(vt_symbol, 0.0) or 0.0)
+        slippage = float(self.slippages.get(vt_symbol, 0.0) or 0.0)
+        return turnover * rate + float(volume) * self._contract_size(vt_symbol) * slippage
+
+    def _cash_to_pay(self, vt_symbol: str, price: float, volume: float) -> float:
+        """买入应付：名义本金 + 手续费 + 滑点。"""
+        turnover = float(price) * float(volume) * self._contract_size(vt_symbol)
+        return turnover + self._trade_fee(vt_symbol, turnover, volume)
+
+    def _cash_to_receive(self, vt_symbol: str, price: float, volume: float) -> float:
+        """卖出应收：名义本金 - 手续费 - 滑点。"""
+        turnover = float(price) * float(volume) * self._contract_size(vt_symbol)
+        return turnover - self._trade_fee(vt_symbol, turnover, volume)
+
+    def _release_frozen_cash(self, vt_orderid: str) -> None:
+        """退回某笔委托冻结的现金。"""
+        frozen = self._frozen_cash.pop(vt_orderid, 0.0)
+        if frozen:
+            self.cash += frozen
+
+    def _log_cash_reject(self, vt_symbol: str, need: float) -> None:
+        """同一标的每个交易日只记一次拒单，避免每根 K 线刷屏。"""
+        day = ""
+        if isinstance(self.datetime, datetime) and self.datetime.year > 1970:
+            day = self.datetime.date().isoformat()
+        key = f"{vt_symbol}|{day}"
+        if key in self._cash_reject_logged:
+            return
+        self._cash_reject_logged.add(key)
+        self.output(
+            _("现金不足，拒单 {}，需要 {:.2f}，可用 {:.2f}").format(
+                vt_symbol, need, self.cash
+            )
+        )
+
+    def _settle_trade_cash(self, order: OrderData, trade: TradeData) -> None:
+        """成交时按实际成交价结算：先退冻结，买单再扣、卖单再加。"""
+        self._release_frozen_cash(order.vt_orderid)
+        if self._reserves_cash(order.direction, order.offset):
+            self.cash -= self._cash_to_pay(order.vt_symbol, trade.price, trade.volume)
+        elif self._releases_cash(order.direction, order.offset):
+            self.cash += self._cash_to_receive(order.vt_symbol, trade.price, trade.volume)
+
     def send_order(
         self,
         strategy: StrategyTemplate,
@@ -941,8 +1012,14 @@ class BacktestingEngine:
         net: bool,
         mark: str = ""
     ) -> list[str]:
-        """发送委托"""
+        """发送委托。买入开仓现金不够时整笔退回，不砍数量。"""
         price = round_to(price, self.priceticks.get(vt_symbol, 0.01))
+        frozen = 0.0
+        if self._reserves_cash(direction, offset) and price > 0 and volume > 0:
+            frozen = self._cash_to_pay(vt_symbol, price, volume)
+            if self.cash + 1e-6 < frozen:
+                self._log_cash_reject(vt_symbol, frozen)
+                return []
         symbol, exchange = extract_vt_symbol(vt_symbol)
 
         self.limit_order_count += 1
@@ -966,6 +1043,9 @@ class BacktestingEngine:
 
         self.active_limit_orders[order.vt_orderid] = order
         self.limit_orders[order.vt_orderid] = order
+        if frozen > 0:
+            self.cash -= frozen
+            self._frozen_cash[order.vt_orderid] = frozen
 
         return [order.vt_orderid]
 
@@ -974,6 +1054,7 @@ class BacktestingEngine:
         if vt_orderid not in self.active_limit_orders:
             return
         order: OrderData = self.active_limit_orders.pop(vt_orderid)
+        self._release_frozen_cash(vt_orderid)
 
         order.status = Status.CANCELLED
         self.strategy.update_order(order)

@@ -625,6 +625,10 @@ class StrategyTemplate(ABC):
         """查询引擎类型"""
         return cast(EngineType, self.strategy_engine.get_engine_type())
 
+    def uses_own_cash_limit(self) -> bool:
+        """实盘才用策略自己的资金上限。回测只由引擎初始资金决定能不能买。"""
+        return self.get_engine_type() != EngineType.BACKTESTING
+
     def get_pricetick(self, vt_symbol: str) -> float:
         """查询合约最小价格跳动"""
         return cast(float, self.strategy_engine.get_pricetick(self, vt_symbol))
