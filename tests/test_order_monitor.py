@@ -1,4 +1,4 @@
-"""卖出超时按行情 bar 根数撤单，不使用墙钟。"""
+"""卖出超时用行情时刻相减，不数 bar，也不用墙钟。"""
 
 from datetime import datetime, timedelta
 
@@ -24,31 +24,26 @@ class _Strategy:
         return None
 
 
-def _step(monitor: OrderMonitor, start: datetime, bars: int) -> None:
-    for i in range(1, bars + 1):
-        monitor.check(start + timedelta(minutes=i))
-
-
-def test_five_bars_cancel_on_the_fifth() -> None:
+def test_cancels_when_market_time_reaches_timeout() -> None:
     strategy = _Strategy()
     monitor = OrderMonitor(strategy, timeout=300, alert=False)
     start = datetime(2026, 6, 8, 10, 0)
     monitor.track(["1"], "603360.SSE", mark="减半", moment=start)
 
-    _step(monitor, start, 4)
+    monitor.check(start + timedelta(minutes=4))
     assert strategy.cancelled == []
 
     monitor.check(start + timedelta(minutes=5))
     assert strategy.cancelled == ["1"]
 
 
-def test_lunch_gap_counts_as_one_bar() -> None:
+def test_time_gap_uses_clock_difference() -> None:
     strategy = _Strategy()
     monitor = OrderMonitor(strategy, timeout=300, alert=False)
     start = datetime(2026, 6, 8, 11, 29)
     monitor.track(["1"], "603360.SSE", moment=start)
     monitor.check(datetime(2026, 6, 8, 13, 0))
-    assert strategy.cancelled == []
+    assert strategy.cancelled == ["1"]
 
 
 def test_without_market_clock_does_not_use_wall_time() -> None:

@@ -34,8 +34,7 @@ class OrderRecord:
 
     vt_orderid: str
     vt_symbol: str
-    send_time: datetime              # 登记时的行情 bar 时间
-    send_index: int = 0              # 登记时已经走过的 bar 序号
+    send_time: datetime              # 登记时的行情时间
     mark: str = ""                   # 下单原因
     label: str = ""                  # 委托类型标签（如"卖出"），覆盖监控器默认标签
     alerted: bool = False            # 是否已告警
@@ -79,9 +78,6 @@ class OrderMonitor:
 
         # 在途委托：vt_orderid -> 监控记录
         self.records: dict[str, OrderRecord] = {}
-        # 行情 bar 序号。只在 bar 时间向前走一格时 +1，不看墙钟，午休跳变也只算 1 根。
-        self._bar_index: int = 0
-        self._bar_key: datetime | None = None
 
     # ------------------------------------------------------------------
     # 登记 / 摘除
@@ -102,14 +98,12 @@ class OrderMonitor:
         行情时钟。空列表调用无副作用（下单未被受理时可直接透传）。
         """
         clock = self._market_clock(moment)
-        send_index = self._advance(clock) if clock is not None else self._bar_index
         send_time = clock if clock is not None else datetime.min
         for vt_orderid in vt_orderids:
             self.records[vt_orderid] = OrderRecord(
                 vt_orderid=vt_orderid,
                 vt_symbol=vt_symbol,
                 send_time=send_time,
-                send_index=send_index,
                 mark=mark,
                 label=label,
             )
@@ -178,9 +172,8 @@ class OrderMonitor:
     def check(self, moment: datetime | None = None) -> list[OrderRecord]:
         """检查全部在途委托，返回本轮因超时处理的记录（未超时返回空列表）
 
-        超时按行情 bar 根数，不用墙钟。``timeout`` 秒对应 ``timeout / 每根 bar 秒数``
-        根 bar，1 分钟线、300 秒就是 5 根。同一分钟内的多次调用只算一根；
-        午休从 11:29 跳到 13:00 也只算一根。没有行情时间时不撤单。
+        用行情时间相减：当前 bar 的时刻减去挂单时的时刻，达到 ``timeout`` 秒就撤。
+        不数 bar 根数，也不用墙钟。没有行情时间时不撤单。
 
         策略 ``trading`` 为 False 时直接返回（引擎停止策略时已全撤委托，此时再告警
         或撤单没有意义，且 ``cancel_order`` 本身也是空操作）。
@@ -193,15 +186,15 @@ class OrderMonitor:
         clock = self._market_clock(moment)
         if clock is None:
             return []
-        index = self._advance(clock)
-        limit = self._timeout_bars()
         handled: list[OrderRecord] = []
         for record in list(self.records.values()):
             if record.alerted:
                 continue
+            if record.send_time.year < 1971:
+                continue
 
-            passed = index - record.send_index
-            if passed < limit:
+            elapsed = self._elapsed_seconds(record.send_time, clock)
+            if elapsed < self.timeout:
                 continue
 
             order: OrderData | None = self._get_order(record.vt_orderid)
@@ -210,7 +203,7 @@ class OrderMonitor:
                 self.untrack(record.vt_orderid)
                 continue
 
-            self._on_timeout(record, order, passed * self._bar_seconds())
+            self._on_timeout(record, order, elapsed)
             handled.append(record)
         return handled
 
@@ -272,7 +265,7 @@ class OrderMonitor:
         return (contract.name or "") if contract else ""
 
     def _market_clock(self, moment: datetime | None) -> datetime | None:
-        """行情 bar 时间。只接受调用方传入的时刻或引擎行情时钟，不用墙钟。"""
+        """行情时间。只接受调用方传入的时刻或引擎行情时钟，不用墙钟。"""
         if isinstance(moment, datetime):
             return moment
         engine = getattr(self.strategy, "strategy_engine", None)
@@ -281,56 +274,13 @@ class OrderMonitor:
             return clock
         return None
 
-    def _bar_seconds(self) -> float:
-        """一根 bar 的秒数。引擎没标明周期时按 1 分钟。"""
-        engine = getattr(self.strategy, "strategy_engine", None)
-        interval = getattr(engine, "interval", None)
-        value = getattr(interval, "value", "") if interval is not None else ""
-        if value in {"1m", "m"}:
-            return 60.0
-        if value in {"1h", "h"}:
-            return 3600.0
-        if value in {"d", "1d"}:
-            return 86400.0
-        return 60.0
-
-    def _timeout_bars(self) -> int:
-        """超时要走过的 bar 根数。300 秒、1 分钟线 = 5 根。"""
-        bar = self._bar_seconds()
-        if bar <= 0:
-            return 1
-        return max(1, int(self.timeout // bar))
-
-    def _floor_bar(self, moment: datetime) -> datetime:
-        """把时刻落到它所在的那根 bar 上。同一根 bar 内的多次 tick 算同一格。"""
-        seconds = int(self._bar_seconds())
-        if seconds <= 0:
-            seconds = 60
-        if seconds >= 86400:
-            return moment.replace(hour=0, minute=0, second=0, microsecond=0)
-        if seconds % 60 == 0:
-            step = seconds // 60
-            floored = (moment.minute // step) * step if step else 0
-            return moment.replace(minute=floored, second=0, microsecond=0)
-        sod = moment.hour * 3600 + moment.minute * 60 + moment.second
-        sod -= sod % seconds
-        return moment.replace(
-            hour=sod // 3600,
-            minute=(sod % 3600) // 60,
-            second=sod % 60,
-            microsecond=0,
-        )
-
-    def _advance(self, moment: datetime) -> int:
-        """行情 bar 向前走一格时序号 +1。时钟跳过午休也只加 1。"""
-        key = self._floor_bar(moment)
-        if self._bar_key is None:
-            self._bar_key = key
-            return self._bar_index
-        if key > self._bar_key:
-            self._bar_index += 1
-            self._bar_key = key
-        return self._bar_index
+    @staticmethod
+    def _elapsed_seconds(start: datetime, end: datetime) -> float:
+        """两个行情时刻相差多少秒。一侧带时区、一侧不带时，去掉时区再比。"""
+        if (start.tzinfo is None) != (end.tzinfo is None):
+            start = start.replace(tzinfo=None)
+            end = end.replace(tzinfo=None)
+        return (end - start).total_seconds()
 
     def _get_order(self, vt_orderid: str) -> OrderData | None:
         """从策略的委托缓存取委托数据；策略没提供 ``get_order`` 时返回 None"""
