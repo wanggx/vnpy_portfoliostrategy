@@ -805,6 +805,13 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
         if self._run_sync_live:
             self._sync_params_to_live(self._run_strategy_setting)
 
+        # 上一轮的分钟线和成交还挂在对话框上。先丢掉，避免下一轮回放时
+        # 两份行情同时活着，垃圾回收打在正在重绘的曲线上。
+        previous = self._engine
+        self._engine = None
+        if previous is not None:
+            previous.clear_data()
+
         self._stop_flag = False
         self._set_status(BacktestStatus.RUNNING)
         self._progress_phase = "load"

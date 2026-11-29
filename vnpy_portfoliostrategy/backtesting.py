@@ -152,6 +152,9 @@ class BacktestingEngine:
         self.logs.clear()
         self.daily_results.clear()
         self.daily_df = None
+        self.history_data.clear()
+        self.bars.clear()
+        self.dts.clear()
         self.trading_days.clear()
         self._day_loaded.clear()
         self._t1_trading_date = None
