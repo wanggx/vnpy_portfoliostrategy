@@ -57,6 +57,17 @@ class _BacktestMainEngine:
         return None
 
 
+def _typical_value(mapping: dict[str, float], fallback: float) -> float:
+    """取字典里出现最多的值。界面给每个初始标的填的是同一个费率。"""
+    if not mapping:
+        return fallback
+    counts: dict[float, int] = {}
+    for value in mapping.values():
+        number = float(value)
+        counts[number] = counts.get(number, 0) + 1
+    return max(counts, key=lambda item: counts[item])
+
+
 class BacktestingEngine:
     """组合策略回测引擎"""
 
@@ -73,6 +84,11 @@ class BacktestingEngine:
         self.slippages: dict[str, float]
         self.sizes: dict[str, float]
         self.priceticks: dict[str, float]
+        # 盘中新订阅的标的沿用这次回测的合约参数，不另记成 0。
+        self.default_rate: float = 0.0
+        self.default_slippage: float = 0.0
+        self.default_size: float = 1.0
+        self.default_pricetick: float = 0.01
 
         self.capital: float = 1_000_000
         # 可用现金（不含冻结）。初始等于 capital；买单按名义本金+费用冻结，
@@ -169,6 +185,10 @@ class BacktestingEngine:
         self.slippages = dict(slippages)
         self.sizes = dict(sizes)
         self.priceticks = dict(priceticks)
+        self.default_rate = _typical_value(self.rates, 0.0)
+        self.default_slippage = _typical_value(self.slippages, 0.0)
+        self.default_size = _typical_value(self.sizes, 1.0)
+        self.default_pricetick = _typical_value(self.priceticks, 0.01)
 
         self.start = start
         if not end:
@@ -266,11 +286,15 @@ class BacktestingEngine:
         if not vt_symbol or vt_symbol in self.vt_symbols:
             return False
         self.vt_symbols.append(vt_symbol)
-        self.rates.setdefault(vt_symbol, 0.0)
-        self.slippages.setdefault(vt_symbol, 0.0)
-        self.sizes.setdefault(vt_symbol, 1.0)
-        self.priceticks.setdefault(vt_symbol, 0.01)
+        self._fill_contract_defaults(vt_symbol)
         return True
+
+    def _fill_contract_defaults(self, vt_symbol: str) -> None:
+        """给还没有合约参数的标的补上本次回测的费率、滑点、乘数和最小变动。"""
+        self.rates.setdefault(vt_symbol, self.default_rate)
+        self.slippages.setdefault(vt_symbol, self.default_slippage)
+        self.sizes.setdefault(vt_symbol, self.default_size)
+        self.priceticks.setdefault(vt_symbol, self.default_pricetick)
 
     def _active_symbols(self) -> set[str]:
         """当前应关注的标的：策略订阅 ∪ 有持仓。"""
@@ -481,9 +505,7 @@ class BacktestingEngine:
                 close = pre_closes.get(vt_symbol, 0)
                 if close:
                     daily_result.update_close_prices({vt_symbol: close})
-                self.sizes.setdefault(vt_symbol, 1.0)
-                self.rates.setdefault(vt_symbol, 0.0)
-                self.slippages.setdefault(vt_symbol, 0.0)
+                self._fill_contract_defaults(vt_symbol)
 
             daily_result.calculate_pnl(
                 pre_closes,
@@ -865,8 +887,6 @@ class BacktestingEngine:
 
             long_cross_price: float = bar.low_price
             short_cross_price: float = bar.high_price
-            long_best_price: float = bar.open_price
-            short_best_price: float = bar.open_price
 
             # 推送委托未成交状态更新
             if order.status == Status.SUBMITTING:
@@ -913,10 +933,9 @@ class BacktestingEngine:
             # 推送成交信息
             self.trade_count += 1
 
-            if long_cross:
-                trade_price = min(order.price, long_best_price)
-            else:
-                trade_price = max(order.price, short_best_price)
+            # 1 分钟线只用来判断这一分钟有没有打到限价。实盘是 tick，通常一分钟内就成交，
+            # 成交价靠近限价，不拿这根 K 线的开盘价或更优的一端来成交。
+            trade_price = order.price
 
             trade: TradeData = TradeData(
                 symbol=order.symbol,

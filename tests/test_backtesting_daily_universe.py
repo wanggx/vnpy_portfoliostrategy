@@ -64,6 +64,26 @@ def test_set_parameters_copies_seed_list() -> None:
     assert "000001.SZSE" in engine.vt_symbols
 
 
+def test_register_symbol_uses_backtest_rate() -> None:
+    engine = BacktestingEngine()
+    engine.set_parameters(
+        vt_symbols=["600000.SSE"],
+        interval=Interval.MINUTE,
+        start=datetime(2024, 1, 2),
+        end=datetime(2024, 1, 5),
+        rates={"600000.SSE": 0.0002},
+        slippages={"600000.SSE": 0.01},
+        sizes={"600000.SSE": 1.0},
+        priceticks={"600000.SSE": 0.01},
+        capital=30_000,
+    )
+    engine._register_symbol("000001.SZSE")
+    assert engine.rates["000001.SZSE"] == 0.0002
+    assert engine.slippages["000001.SZSE"] == 0.01
+    assert engine.sizes["000001.SZSE"] == 1.0
+    assert engine.priceticks["000001.SZSE"] == 0.01
+
+
 def test_prepare_day_empty_pool_uses_seed_not_grown_list(monkeypatch) -> None:
     engine = _engine(seeds=["600000.SSE"])
     engine._register_symbol("000001.SZSE")

@@ -102,14 +102,15 @@ def test_cancel_returns_frozen_cash() -> None:
 def test_fill_settles_at_trade_price_including_fee() -> None:
     engine = _engine(10_000, rate=0.0003)
     ids = _buy(engine, 10, 500)
-    # 限价 10 冻结 5000 * 1.0003；成交价取 bar.open = 9.5
+    # 限价 10。这一分钟开盘 9.5、最低 9.5，仍按限价成交，不拿更低的开盘价。
     engine.bars["600000.SSE"] = _bar(9.5)
     engine.bars["600000.SSE"].high_price = 10
     engine.bars["600000.SSE"].low_price = 9.5
     engine.cross_limit_order()
     assert ids[0] not in engine.active_limit_orders
     assert engine._frozen_cash == {}
-    assert engine.cash == pytest.approx(10_000 - 9.5 * 500 * 1.0003)
+    assert engine.cash == pytest.approx(10_000 - 10 * 500 * 1.0003)
+    assert engine.trades[next(iter(engine.trades))].price == 10
 
 
 def test_sell_close_returns_cash() -> None:

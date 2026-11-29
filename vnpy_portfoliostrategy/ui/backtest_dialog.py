@@ -865,6 +865,11 @@ class PortfolioBacktestDialog(QtWidgets.QDialog):
                 self.vt_symbols, interval, start, rates, slippages,
                 sizes, priceticks, capital=capital, end=end,
             )
+            # 启动时订阅列表可能是空的，费率字典里没有样本。新订阅仍用界面上的值。
+            engine.default_rate = rate
+            engine.default_slippage = slippage
+            engine.default_size = size
+            engine.default_pricetick = pricetick
 
             # 注入 ReplaySentimentContext（阶段四核心）
             self._inject_sentiment_context(engine)
