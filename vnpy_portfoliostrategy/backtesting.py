@@ -889,6 +889,19 @@ class BacktestingEngine:
             if not long_cross and not short_cross:
                 continue
 
+            # 卖出平仓不能卖过现有持仓。旧限价单还挂着、仓位已经被别的卖单平掉时，撤掉这张单。
+            if (
+                self._releases_cash(order.direction, order.offset)
+                and self._tracks_position(self.strategy)
+            ):
+                held = float(self.strategy.pos_data.get(order.vt_symbol, 0) or 0)
+                if held + 1e-6 < float(order.volume):
+                    self.active_limit_orders.pop(order.vt_orderid, None)
+                    self._release_sell_frozen(order.vt_orderid, order.volume)
+                    order.status = Status.CANCELLED
+                    self.strategy.update_order(order)
+                    continue
+
             # 推送委托成交状态更新
             order.traded = order.volume
             order.status = Status.ALLTRADED
@@ -997,13 +1010,25 @@ class BacktestingEngine:
         position = float(strategy.pos_data.get(vt_symbol, 0) or 0)
         if position <= 0:
             return 0.0
-        frozen = float(strategy.sell_frozen_data.get(vt_symbol, 0) or 0)
+        # 以引擎里仍挂着的卖单为准。日切不能把这些冻结清掉后再卖一次。
+        frozen = max(
+            float(strategy.sell_frozen_data.get(vt_symbol, 0) or 0),
+            self._active_sell_frozen(vt_symbol),
+        )
         if getattr(strategy, "t1", False):
             yesterday = float(strategy.yd_pos_data.get(vt_symbol, 0) or 0)
             base = min(position, yesterday)
         else:
             base = position
         return max(base - frozen, 0.0)
+
+    def _active_sell_frozen(self, vt_symbol: str) -> float:
+        """该标的上仍未成交的卖出委托一共冻了多少。"""
+        total = 0.0
+        for vt_orderid, (symbol, volume) in self._sell_frozen_by_orderid.items():
+            if symbol == vt_symbol and vt_orderid in self.active_limit_orders:
+                total += float(volume)
+        return total
 
     def _freeze_sell(
         self,
@@ -1216,11 +1241,14 @@ class BacktestingEngine:
         return
 
     def _rollover_t1_positions(self, day: date) -> None:
-        """交易日切换：把持仓全部记为昨仓，清今仓与卖出冻结。
+        """交易日切换：把持仓全部记为昨仓，清今仓。
 
         实盘靠券商日切后的持仓回报 ``sync_t1_position``；回测没有经纪商，
         在 ``run_backtesting`` 每个交易日开始时模拟一次（与 CTA 回测同口径）：
         ``yd_pos = pos``、``td_pos = 0``。策略 ``t1=False`` 时跳过。
+
+        没有对应在途卖单的冻结清掉。还挂着的卖单继续占着可卖量，避免日切后
+        同一批股票再卖一次。
         """
         strategy: StrategyTemplate | None = getattr(self, "strategy", None)
         if strategy is None or not getattr(strategy, "t1", False):
@@ -1240,6 +1268,11 @@ class BacktestingEngine:
             if position > 0:
                 holdings.append(f"{vt_symbol}={position}")
         strategy.sell_frozen_data.clear()
+        for vt_orderid, (vt_symbol, volume) in self._sell_frozen_by_orderid.items():
+            if vt_orderid not in self.active_limit_orders:
+                continue
+            current = float(strategy.sell_frozen_data.get(vt_symbol, 0) or 0)
+            strategy.sell_frozen_data[vt_symbol] = current + float(volume)
         prev_day: date = self._t1_trading_date
         self._t1_trading_date = day
         if holdings:

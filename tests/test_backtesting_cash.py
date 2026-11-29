@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 
 import pytest
 from vnpy.trader.constant import Direction, Exchange, Interval, Offset
@@ -282,3 +282,43 @@ def test_t1_today_buy_cannot_be_sold() -> None:
     engine.strategy = strategy
     assert strategy.get_sellable("600000.SSE") == 0
     assert _sell(engine, 10) == []
+
+
+def test_day_rollover_keeps_working_sell_frozen() -> None:
+    """隔夜未成交的卖单继续占可卖量，日切后不能把同一批股票再卖一次。"""
+    engine = _engine(100_000)
+    strategy = _held(engine)
+    ids = _sell(engine, 20.74, 300)
+    engine._rollover_t1_positions(date(2024, 1, 2))
+    engine._rollover_t1_positions(date(2024, 1, 3))
+    assert strategy.sell_frozen_data["600000.SSE"] == 300
+    assert strategy.get_sellable("600000.SSE") == 200
+    assert ids[0] in engine.active_limit_orders
+    assert _sell(engine, 20.67, 300) == []
+
+    hit = _bar(21)
+    hit.open_price = 21
+    hit.high_price = 21
+    hit.low_price = 20
+    engine.bars["600000.SSE"] = hit
+    engine.cross_limit_order()
+    assert strategy.get_pos("600000.SSE") == 200
+    assert len(engine.trades) == 1
+
+
+def test_resting_sell_is_cancelled_when_position_is_gone() -> None:
+    engine = _engine(100_000)
+    strategy = _held(engine)
+    ids = _sell(engine, 10, 500)
+    strategy.pos_data["600000.SSE"] = 0
+    strategy.yd_pos_data["600000.SSE"] = 0
+    hit = _bar(11)
+    hit.open_price = 11
+    hit.high_price = 11
+    hit.low_price = 10
+    engine.bars["600000.SSE"] = hit
+    engine.cross_limit_order()
+    assert engine.trades == {}
+    assert ids[0] not in engine.active_limit_orders
+    assert strategy.get_pos("600000.SSE") == 0
+    assert strategy.sell_frozen_data["600000.SSE"] == 0

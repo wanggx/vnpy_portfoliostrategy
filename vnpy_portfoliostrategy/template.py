@@ -331,7 +331,17 @@ class StrategyTemplate(ABC):
         return
 
     def on_time(self) -> None:
-        """时钟回调：实盘由 ``EVENT_TIMER`` 约每秒调用；回测由引擎推进时间时调用。"""
+        """时钟回调：实盘由 ``EVENT_TIMER`` 约每秒调用；回测由引擎推进时间时调用。
+
+        回测在本根 K 线撮合之前调用。卖出监控若在这里先撤掉已超时的单，
+        这根 K 线就不会再成交它，随后 ``on_bars`` 按当时条件重新卖。
+        """
+        monitor = getattr(self, "sell_monitor", None)
+        if monitor is not None:
+            # 只用引擎行情时钟。没有行情时间就不动，避免用墙钟把超时算短或算长。
+            clock = getattr(self.strategy_engine, "datetime", None)
+            if isinstance(clock, datetime) and clock.year > 1970:
+                monitor.check(clock)
         self._fire_due_session_hooks()
 
     def iter_session_hook_datetimes(self, day: date) -> list[datetime]:

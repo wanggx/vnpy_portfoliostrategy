@@ -421,7 +421,7 @@ class NearMaSurgeStrategy(StrategyTemplate):
             return
 
         # 1. 卖出委托监控：挂满 SELL_ORDER_TIMEOUT 仍未全部成交则告警并撤单
-        self.sell_monitor.check()
+        self.sell_monitor.check(tick.datetime)
 
         vt_symbol: str = tick.vt_symbol
         pos: int = self.get_pos(vt_symbol)
@@ -439,7 +439,7 @@ class NearMaSurgeStrategy(StrategyTemplate):
                         vt_symbol, result.price, result.volume, mark=result.reason
                     )
                     self.sell_monitor.track(
-                        vt_orderids, vt_symbol, mark=result.reason
+                        vt_orderids, vt_symbol, mark=result.reason, moment=tick.datetime
                     )
                     msg: str = self._fmt_sell_msg(vt_symbol, tick, result)
                     self.write_log(msg)
