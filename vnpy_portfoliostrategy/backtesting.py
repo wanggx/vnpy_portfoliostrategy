@@ -80,6 +80,9 @@ class BacktestingEngine:
         self.cash: float = self.capital
         self._frozen_cash: dict[str, float] = {}
         self._cash_reject_logged: set[str] = set()
+        # 未成交卖单冻结的可卖量。成交或撤单（含卖出超时撤单）时退回。
+        self._sell_frozen_by_orderid: dict[str, tuple[str, float]] = {}
+        self._sell_reject_logged: set[str] = set()
         self.risk_free: float = 0
         self.annual_days: int = 240
 
@@ -139,6 +142,8 @@ class BacktestingEngine:
         self.cash = float(self.capital)
         self._frozen_cash.clear()
         self._cash_reject_logged.clear()
+        self._sell_frozen_by_orderid.clear()
+        self._sell_reject_logged.clear()
 
     def set_parameters(
         self,
@@ -175,6 +180,8 @@ class BacktestingEngine:
         self.cash = float(capital)
         self._frozen_cash.clear()
         self._cash_reject_logged.clear()
+        self._sell_frozen_by_orderid.clear()
+        self._sell_reject_logged.clear()
         self.risk_free = risk_free
         self.annual_days = annual_days
 
@@ -912,6 +919,7 @@ class BacktestingEngine:
                 mark=order.mark,
             )
 
+            self._release_sell_frozen(order.vt_orderid, trade.volume)
             self._settle_trade_cash(order, trade)
             self.strategy.update_trade(trade)
             self.trades[trade.vt_tradeid] = trade
@@ -977,6 +985,70 @@ class BacktestingEngine:
         if frozen:
             self.cash += frozen
 
+    def _tracks_position(self, strategy: StrategyTemplate) -> bool:
+        """策略有持仓账时，卖出平仓才按可卖量收单。"""
+        return hasattr(strategy, "pos_data") and hasattr(strategy, "sell_frozen_data")
+
+    def _sellable_volume(self, strategy: StrategyTemplate, vt_symbol: str) -> float:
+        """还能卖多少。没持仓是 0；未成交卖单已经冻掉的数量不能再卖。
+
+        T+1 只卖昨仓。T+0 卖当前持仓。两者都要扣掉尚未成交的卖出冻结。
+        """
+        position = float(strategy.pos_data.get(vt_symbol, 0) or 0)
+        if position <= 0:
+            return 0.0
+        frozen = float(strategy.sell_frozen_data.get(vt_symbol, 0) or 0)
+        if getattr(strategy, "t1", False):
+            yesterday = float(strategy.yd_pos_data.get(vt_symbol, 0) or 0)
+            base = min(position, yesterday)
+        else:
+            base = position
+        return max(base - frozen, 0.0)
+
+    def _freeze_sell(
+        self,
+        strategy: StrategyTemplate,
+        vt_symbol: str,
+        vt_orderid: str,
+        volume: float,
+    ) -> None:
+        """卖单发出但还没成交时冻住可卖量。"""
+        current = float(strategy.sell_frozen_data.get(vt_symbol, 0) or 0)
+        strategy.sell_frozen_data[vt_symbol] = current + volume
+        self._sell_frozen_by_orderid[vt_orderid] = (vt_symbol, float(volume))
+
+    def _release_sell_frozen(self, vt_orderid: str, volume: float) -> None:
+        """成交或撤单时退回该委托冻结的可卖量。"""
+        frozen = self._sell_frozen_by_orderid.get(vt_orderid)
+        if not frozen or volume <= 0:
+            return
+        strategy: StrategyTemplate | None = getattr(self, "strategy", None)
+        vt_symbol, frozen_volume = frozen
+        release = min(float(volume), float(frozen_volume))
+        if strategy is not None and hasattr(strategy, "sell_frozen_data"):
+            current = float(strategy.sell_frozen_data.get(vt_symbol, 0) or 0)
+            strategy.sell_frozen_data[vt_symbol] = max(current - release, 0.0)
+        left = float(frozen_volume) - release
+        if left > 1e-9:
+            self._sell_frozen_by_orderid[vt_orderid] = (vt_symbol, left)
+        else:
+            self._sell_frozen_by_orderid.pop(vt_orderid, None)
+
+    def _log_sell_reject(self, vt_symbol: str, volume: float, available: float) -> None:
+        """同一标的每个交易日只记一次拒单，避免每根 K 线刷屏。"""
+        day = ""
+        if isinstance(self.datetime, datetime) and self.datetime.year > 1970:
+            day = self.datetime.date().isoformat()
+        key = f"{vt_symbol}|{day}"
+        if key in self._sell_reject_logged:
+            return
+        self._sell_reject_logged.add(key)
+        self.output(
+            _("无可卖持仓，拒单 {}，委托 {:.0f}，可卖 {:.0f}").format(
+                vt_symbol, volume, available
+            )
+        )
+
     def _log_cash_reject(self, vt_symbol: str, need: float) -> None:
         """同一标的每个交易日只记一次拒单，避免每根 K 线刷屏。"""
         day = ""
@@ -1012,7 +1084,7 @@ class BacktestingEngine:
         net: bool,
         mark: str = ""
     ) -> list[str]:
-        """发送委托。买入开仓现金不够时整笔退回，不砍数量。"""
+        """发送委托。买入现金不够、或卖出超过可卖量时整笔退回，不砍数量。"""
         price = round_to(price, self.priceticks.get(vt_symbol, 0.01))
         frozen = 0.0
         if self._reserves_cash(direction, offset) and price > 0 and volume > 0:
@@ -1020,6 +1092,17 @@ class BacktestingEngine:
             if self.cash + 1e-6 < frozen:
                 self._log_cash_reject(vt_symbol, frozen)
                 return []
+        sell_volume = 0.0
+        if (
+            self._releases_cash(direction, offset)
+            and volume > 0
+            and self._tracks_position(strategy)
+        ):
+            available = self._sellable_volume(strategy, vt_symbol)
+            if volume > available + 1e-6:
+                self._log_sell_reject(vt_symbol, volume, available)
+                return []
+            sell_volume = float(volume)
         symbol, exchange = extract_vt_symbol(vt_symbol)
 
         self.limit_order_count += 1
@@ -1046,6 +1129,8 @@ class BacktestingEngine:
         if frozen > 0:
             self.cash -= frozen
             self._frozen_cash[order.vt_orderid] = frozen
+        if sell_volume > 0:
+            self._freeze_sell(strategy, vt_symbol, order.vt_orderid, sell_volume)
 
         return [order.vt_orderid]
 
@@ -1055,6 +1140,7 @@ class BacktestingEngine:
             return
         order: OrderData = self.active_limit_orders.pop(vt_orderid)
         self._release_frozen_cash(vt_orderid)
+        self._release_sell_frozen(vt_orderid, order.volume)
 
         order.status = Status.CANCELLED
         self.strategy.update_order(order)

@@ -184,6 +184,101 @@ def test_strategy_cash_gate_lets_buy_through_in_backtest() -> None:
 def test_clear_data_restores_capital() -> None:
     engine = _engine(10_000)
     _buy(engine, 10, 100)
+    engine._sell_frozen_by_orderid["x"] = ("600000.SSE", 100)
+    engine._sell_reject_logged.add("600000.SSE|2024-01-02")
     engine.clear_data()
     assert engine.cash == 10_000
     assert engine._frozen_cash == {}
+    assert engine._sell_frozen_by_orderid == {}
+    assert engine._sell_reject_logged == set()
+
+
+def _held(engine: BacktestingEngine, volume: int = 500, t1: bool = True) -> _MiniStrategy:
+    strategy = _MiniStrategy(engine, "held", ["600000.SSE"], {"t1": t1})
+    strategy.pos_data["600000.SSE"] = volume
+    if t1:
+        strategy.yd_pos_data["600000.SSE"] = volume
+    engine.strategy = strategy
+    return strategy
+
+
+def _sell(engine: BacktestingEngine, price: float, volume: float = 500) -> list[str]:
+    return engine.send_order(
+        engine.strategy,
+        "600000.SSE",
+        Direction.SHORT,
+        Offset.CLOSE,
+        price,
+        volume,
+        False,
+        False,
+    )
+
+
+def test_unfilled_sell_freezes_sellable() -> None:
+    engine = _engine(100_000)
+    strategy = _held(engine)
+    ids = _sell(engine, 20.74)
+    assert ids
+    assert strategy.get_sellable("600000.SSE") == 0
+    assert strategy.get_pos("600000.SSE") == 500
+    orders_before = engine.limit_order_count
+    assert _sell(engine, 20.67) == []
+    assert engine.limit_order_count == orders_before
+    assert list(engine.active_limit_orders) == ids
+
+
+def test_missed_sell_limit_does_not_fill_twice() -> None:
+    """7 月 13 日那种情况：限价没打到就再发一笔，两笔不能一起成交。"""
+    engine = _engine(100_000)
+    strategy = _held(engine)
+    ids = _sell(engine, 20.74)
+
+    missed = _bar(20.68)
+    missed.open_price = 20.71
+    missed.high_price = 20.71
+    missed.low_price = 20.47
+    engine.bars["600000.SSE"] = missed
+    engine.cross_limit_order()
+    assert ids[0] in engine.active_limit_orders
+    assert _sell(engine, 20.67) == []
+
+    hit = _bar(20.73)
+    hit.open_price = 20.75
+    hit.high_price = 20.78
+    hit.low_price = 20.65
+    engine.bars["600000.SSE"] = hit
+    engine.cross_limit_order()
+    assert engine.active_limit_orders == {}
+    assert strategy.get_pos("600000.SSE") == 0
+    assert strategy.sell_frozen_data["600000.SSE"] == 0
+    assert len(engine.trades) == 1
+    assert _sell(engine, 20.0) == []
+
+
+def test_cancel_releases_sell_freeze() -> None:
+    engine = _engine(100_000)
+    strategy = _held(engine)
+    ids = _sell(engine, 20.74)
+    engine.cancel_order(strategy, ids[0])
+    assert strategy.get_sellable("600000.SSE") == 500
+    assert strategy.sell_frozen_data["600000.SSE"] == 0
+    assert _sell(engine, 20.74)
+
+
+def test_sell_without_position_is_rejected() -> None:
+    engine = _engine(100_000)
+    _held(engine, volume=0)
+    assert _sell(engine, 10) == []
+    assert engine.limit_order_count == 0
+    assert engine.active_limit_orders == {}
+
+
+def test_t1_today_buy_cannot_be_sold() -> None:
+    engine = _engine(100_000)
+    strategy = _MiniStrategy(engine, "held", ["600000.SSE"], {"t1": True})
+    strategy.pos_data["600000.SSE"] = 500
+    strategy.td_pos_data["600000.SSE"] = 500
+    engine.strategy = strategy
+    assert strategy.get_sellable("600000.SSE") == 0
+    assert _sell(engine, 10) == []
