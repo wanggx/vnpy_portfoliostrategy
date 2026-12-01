@@ -18,6 +18,7 @@ from vnpy_xt import XtGateway
 from vnpy_sqlapp import SqlApp
 from vnpy_scripttrader import ScriptTraderApp
 from vnpy_portfoliostrategy import PortfolioStrategyApp
+from vnpy_watchlist import WatchlistApp
 
 
 def main() -> None:
@@ -39,6 +40,7 @@ def main() -> None:
 
     main_engine.add_app(PortfolioStrategyApp)
     main_engine.add_app(SqlApp)
+    main_engine.add_app(WatchlistApp)
     main_engine.add_app(ScriptTraderApp)
 
     main_window = MainWindow(main_engine, event_engine)

@@ -1,0 +1,326 @@
+"""监控名单拉升策略：只买不卖。
+
+每天 ``on_trading_open`` 从 SqlApp 的 ``stock_watchlist`` 读一次名单。
+买入信号与均线策略相同（窗口拉升或昨收涨幅，再到行业情绪）。
+已成交数量达到名单上的买入数量就停止；没达到且信号成立就按差额继续买。
+买单发出后 120 秒内不再发第二笔，超时用行情时间撤掉剩余。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, time, timedelta
+
+from vnpy.trader.constant import Direction, Interval, Status
+from vnpy.trader.object import BarData, OrderData, TickData, TradeData
+from vnpy.trader.utility import extract_vt_symbol
+
+from vnpy_sqlapp import APP_NAME as SQLAPP_NAME
+
+from vnpy_portfoliostrategy import OrderMonitor, StrategyTemplate, StrategyEngine
+from vnpy_portfoliostrategy.signals.base import SignalType
+from vnpy_watchlist.base import TABLE_NAME, code_to_vt_symbol
+
+from .buy_signals import WatchlistBuySignal
+
+
+class WatchlistSurgeStrategy(StrategyTemplate):
+    """按监控名单买入，不卖出。"""
+
+    author: str = "用Python的交易员"
+
+    price_add: float = 0.05
+    surge_pct: float = 0.03
+    surge_window: int = 300
+    max_day_gain_pct: float = 0.04
+    t1: bool = True
+
+    MIN_SURGE_SPAN: int = 180
+    MARKET_OPEN_TIME: time = time(9, 30)
+    BUY_ORDER_TIMEOUT: float = 120.0
+    DEFAULT_LOT: int = 100
+
+    parameters: list = [
+        "price_add",
+        "surge_pct",
+        "surge_window",
+        "max_day_gain_pct",
+    ]
+
+    variables: list = [
+        "target_names",
+        "target_volumes",
+        "target_order_types",
+        "last_refresh_date",
+        "bought_positions",
+    ]
+
+    def __init__(
+        self,
+        strategy_engine: StrategyEngine,
+        strategy_name: str,
+        vt_symbols: list[str],
+        setting: dict,
+    ) -> None:
+        super().__init__(strategy_engine, strategy_name, vt_symbols, setting)
+        self.target_names: dict[str, str] = {}
+        self.target_volumes: dict[str, int] = {}
+        self.target_order_types: dict[str, str] = {}
+        self.last_refresh_date: str = ""
+        # vt_symbol -> {"volume": int, "price": float}，只累加买入成交
+        self.bought_positions: dict[str, dict] = {}
+        self.buy_signal: WatchlistBuySignal = WatchlistBuySignal(self)
+        self.buy_monitor: OrderMonitor = OrderMonitor(
+            self, timeout=self.BUY_ORDER_TIMEOUT, label="买入"
+        )
+        # 行情时间上的禁买截止。发出、失败、拒单都锁 120 秒。
+        self._block_until: dict[str, datetime] = {}
+        self._bar_day: dict[str, str] = {}
+        self._day_pre_close: dict[str, float] = {}
+        self._last_bar_close: dict[str, float] = {}
+        self._pre_close_cache: dict[tuple[str, str], float] = {}
+
+    def on_init(self) -> None:
+        self.write_log("策略初始化")
+
+    def on_trading_open(self) -> None:
+        """开盘锚点读一次监控名单并订阅。"""
+        self._refresh_watchlist()
+
+    def on_time(self) -> None:
+        """回测在撮合前撤掉已超时的买单，避免这根 K 线还去成交它。"""
+        clock = getattr(self.strategy_engine, "datetime", None)
+        if isinstance(clock, datetime) and clock.year > 1970:
+            self.buy_monitor.check(clock)
+        self._fire_due_session_hooks()
+
+    def on_tick(self, tick: TickData) -> None:
+        if not self.trading:
+            return
+        self.buy_monitor.check(tick.datetime)
+        if tick.datetime.time() < self.MARKET_OPEN_TIME:
+            return
+
+        vt_symbol = tick.vt_symbol
+        if vt_symbol not in self.target_volumes:
+            return
+        result = self.buy_signal.on_tick(tick)
+        if self._bought_volume(vt_symbol) >= int(self.target_volumes[vt_symbol]):
+            return
+        if self.buy_monitor.is_pending(vt_symbol):
+            return
+        blocked = self._block_until.get(vt_symbol)
+        if blocked is not None and tick.datetime < blocked:
+            return
+        if result.type != SignalType.BUY:
+            return
+
+        volume = self._order_volume(vt_symbol)
+        if volume <= 0:
+            return
+        price = self._order_price(vt_symbol, tick.last_price)
+        self._block_until[vt_symbol] = tick.datetime + timedelta(seconds=self.BUY_ORDER_TIMEOUT)
+        vt_orderids = self.buy(vt_symbol, price, volume, mark=result.reason)
+        if not vt_orderids:
+            self._report_failure(vt_symbol, price, volume, "委托没有发出去")
+            return
+        self.buy_monitor.track(vt_orderids, vt_symbol, mark=result.reason, moment=tick.datetime)
+        name = self.symbol_name(vt_symbol)
+        message = (
+            f"买入 {vt_symbol}({name}) {result.reason} "
+            f"价格 {price:.2f} 数量 {volume}"
+        )
+        self.write_log(message)
+        self.send_wecom(message)
+        self.put_event()
+
+    def on_bars(self, bars: dict[str, BarData]) -> None:
+        """回测只推 K 线，合成 tick 后走买入链。"""
+        for bar in bars.values():
+            if bar.close_price <= 0:
+                continue
+            tick = self._bar_to_tick(bar)
+            self.context.last_prices[tick.vt_symbol] = tick.last_price
+            self.on_tick(tick)
+
+    def update_order(self, order: OrderData) -> None:
+        super().update_order(order)
+        self.buy_monitor.update_order(order)
+        if order.status != Status.REJECTED:
+            return
+        name = self.symbol_name(order.vt_symbol)
+        message = (
+            f"委托被拒 {order.vt_symbol}({name}) 价格 {order.price:.2f} "
+            f"委托 {order.volume} 成交 {order.traded}"
+        )
+        self.write_log(message)
+        self.send_wecom(message)
+
+    def update_trade(self, trade: TradeData) -> None:
+        super().update_trade(trade)
+        if trade.direction != Direction.LONG:
+            return
+        vt_symbol = trade.vt_symbol
+        filled = int(trade.volume)
+        if filled <= 0:
+            return
+        current = self.bought_positions.get(vt_symbol) or {"volume": 0, "price": 0.0}
+        old_volume = int(current.get("volume", 0))
+        old_price = float(current.get("price", 0.0))
+        new_volume = old_volume + filled
+        new_price = (
+            (old_volume * old_price + filled * float(trade.price)) / new_volume
+            if new_volume > 0
+            else float(trade.price)
+        )
+        self.bought_positions[vt_symbol] = {"volume": new_volume, "price": new_price}
+        self.sync_data()
+        name = self.symbol_name(vt_symbol)
+        message = (
+            f"成交通知 {vt_symbol}({name}) 价格 {trade.price:.2f} 数量 {filled} "
+            f"累计 {new_volume}"
+        )
+        self.write_log(message)
+        self.send_wecom(message)
+        self.put_event()
+
+    def symbol_name(self, vt_symbol: str) -> str:
+        """日志里的名称优先用合约，合约没有时用名单里的名称。"""
+        main = getattr(self.strategy_engine, "main_engine", None)
+        contract = main.get_contract(vt_symbol) if main is not None else None
+        if contract is not None and getattr(contract, "name", ""):
+            return str(contract.name)
+        return self.target_names.get(vt_symbol, "")
+
+    def _refresh_watchlist(self) -> None:
+        sql_engine = self._sql_engine()
+        if sql_engine is None:
+            self.write_log("未加载 SqlApp，无法读取监控名单")
+            return
+        try:
+            rows = list(sql_engine.query_all(
+                f"SELECT code, name, volume, order_type FROM {TABLE_NAME} ORDER BY code",
+                [],
+            ) or [])
+        except Exception as exc:  # noqa: BLE001 - 读名单失败不影响已有订阅
+            self.write_log(f"读取 {TABLE_NAME} 失败：{exc}")
+            return
+
+        names: dict[str, str] = {}
+        volumes: dict[str, int] = {}
+        order_types: dict[str, str] = {}
+        for row in rows:
+            vt_symbol = code_to_vt_symbol(str(row.get("code", "")))
+            if not vt_symbol:
+                continue
+            names[vt_symbol] = str(row.get("name", "") or "")
+            volumes[vt_symbol] = int(row.get("volume") or 0)
+            order_types[vt_symbol] = str(row.get("order_type") or "")
+
+        self.target_names = names
+        self.target_volumes = volumes
+        self.target_order_types = order_types
+        self.last_refresh_date = self._now().strftime("%Y%m%d")
+
+        new_set = set(names)
+        subscribed = {vt_symbol for vt_symbol in self.vt_symbols if vt_symbol}
+        to_subscribe = [vt_symbol for vt_symbol in new_set if vt_symbol not in subscribed]
+        if to_subscribe:
+            self.strategy_engine.subscribe_symbols(self, to_subscribe)
+        to_unsubscribe = [
+            vt_symbol for vt_symbol in subscribed - new_set
+            if not self.buy_monitor.is_pending(vt_symbol)
+        ]
+        if to_unsubscribe:
+            self.strategy_engine.unsubscribe_symbols(self, to_unsubscribe)
+
+        self.write_log(f"监控名单刷新完成：{len(names)} 只，新订阅 {len(to_subscribe)} 只，退订 {len(to_unsubscribe)} 只")
+        self.sync_data()
+        self.put_event()
+
+    def _bought_volume(self, vt_symbol: str) -> int:
+        position = self.bought_positions.get(vt_symbol) or {}
+        return int(position.get("volume", 0))
+
+    def _order_volume(self, vt_symbol: str) -> int:
+        remaining = int(self.target_volumes.get(vt_symbol, 0)) - self._bought_volume(vt_symbol)
+        lot = self._lot_size(vt_symbol)
+        if lot <= 0:
+            lot = self.DEFAULT_LOT
+        return max(remaining // lot * lot, 0)
+
+    def _lot_size(self, vt_symbol: str) -> int:
+        main = getattr(self.strategy_engine, "main_engine", None)
+        contract = main.get_contract(vt_symbol) if main is not None else None
+        minimum = int(getattr(contract, "min_volume", 0) or 0)
+        return minimum if minimum > 0 else self.DEFAULT_LOT
+
+    def _order_price(self, vt_symbol: str, last_price: float) -> float:
+        if self.target_order_types.get(vt_symbol) == "市价":
+            return float(last_price)
+        return float(last_price) + float(self.price_add)
+
+    def _report_failure(self, vt_symbol: str, price: float, volume: int, reason: str) -> None:
+        name = self.symbol_name(vt_symbol)
+        message = f"买入失败 {vt_symbol}({name}) {reason} 价格 {price:.2f} 数量 {volume}"
+        self.write_log(message)
+        self.send_wecom(message)
+
+    def _sql_engine(self):
+        main = getattr(self.strategy_engine, "main_engine", None)
+        if main is None:
+            return None
+        return main.get_engine(SQLAPP_NAME)
+
+    def _now(self) -> datetime:
+        clock = getattr(self.strategy_engine, "datetime", None)
+        if isinstance(clock, datetime) and clock.year > 1970:
+            return clock
+        return datetime.now()
+
+    def _bar_to_tick(self, bar: BarData) -> TickData:
+        vt_symbol = bar.vt_symbol
+        day = bar.datetime.strftime("%Y%m%d")
+        if self._bar_day.get(vt_symbol) != day:
+            pre_close = self._resolve_pre_close(vt_symbol, bar.datetime)
+            if pre_close <= 0 and vt_symbol in self._last_bar_close:
+                pre_close = self._last_bar_close[vt_symbol]
+            if pre_close > 0:
+                self._day_pre_close[vt_symbol] = pre_close
+            self._bar_day[vt_symbol] = day
+        tick = TickData(
+            symbol=bar.symbol,
+            exchange=bar.exchange,
+            datetime=bar.datetime,
+            last_price=bar.close_price,
+            open_price=bar.open_price,
+            high_price=bar.high_price,
+            low_price=bar.low_price,
+            volume=bar.volume,
+            turnover=bar.turnover,
+            open_interest=bar.open_interest,
+            pre_close=self._day_pre_close.get(vt_symbol, 0.0),
+            gateway_name=bar.gateway_name,
+        )
+        self._last_bar_close[vt_symbol] = bar.close_price
+        return tick
+
+    def _resolve_pre_close(self, vt_symbol: str, dt: datetime) -> float:
+        day_key = dt.strftime("%Y%m%d")
+        cache_key = (vt_symbol, day_key)
+        cached = self._pre_close_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        end_dt = (dt - timedelta(days=1)).replace(hour=23, minute=59, second=59, microsecond=0)
+        start_dt = (dt - timedelta(days=15)).replace(hour=0, minute=0, second=0, microsecond=0)
+        pre = 0.0
+        try:
+            symbol, exchange = extract_vt_symbol(vt_symbol)
+            bars = self.strategy_engine.query_bar_from_datafeed(
+                symbol, exchange, Interval.DAILY, start_dt, end_dt
+            )
+            if bars and bars[-1].close_price > 0:
+                pre = float(bars[-1].close_price)
+        except Exception:  # noqa: BLE001
+            pre = 0.0
+        self._pre_close_cache[cache_key] = pre
+        return pre
