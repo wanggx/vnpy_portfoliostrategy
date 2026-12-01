@@ -1,7 +1,8 @@
 """监控名单拉升策略：只买不卖。
 
 每天 ``on_trading_open`` 从 SqlApp 的 ``stock_watchlist`` 读一次名单。
-买入信号与均线策略相同（窗口拉升或昨收涨幅，再到行业情绪）。
+买入信号是窗口拉升、相对昨收或爆量上涨，再到行业情绪。
+委托类型看名单上的买入方式：市价发交易所市价单，限价发限价单。
 已成交数量达到名单上的买入数量就停止；没达到且信号成立就按差额继续买。
 买单发出后 120 秒内不再发第二笔，超时用行情时间撤掉剩余。
 """
@@ -10,7 +11,7 @@ from __future__ import annotations
 
 from datetime import datetime, time, timedelta
 
-from vnpy.trader.constant import Direction, Interval, Status
+from vnpy.trader.constant import Direction, Interval, OrderType, Status
 from vnpy.trader.object import BarData, OrderData, TickData, TradeData
 from vnpy.trader.utility import extract_vt_symbol
 
@@ -18,7 +19,7 @@ from vnpy_sqlapp import APP_NAME as SQLAPP_NAME
 
 from vnpy_portfoliostrategy import OrderMonitor, StrategyTemplate, StrategyEngine
 from vnpy_portfoliostrategy.signals.base import SignalType
-from vnpy_watchlist.base import TABLE_NAME, code_to_vt_symbol
+from vnpy_watchlist.base import ORDER_MARKET, TABLE_NAME, code_to_vt_symbol
 
 from .buy_signals import WatchlistBuySignal
 
@@ -29,21 +30,26 @@ class WatchlistSurgeStrategy(StrategyTemplate):
     author: str = "用Python的交易员"
 
     price_add: float = 0.05
-    surge_pct: float = 0.03
+    window_gain_pct: float = 0.03
+    day_gain_pct: float = 0.02
     surge_window: int = 300
-    max_day_gain_pct: float = 0.04
+    volume_surge_ratio: float = 3.0
+    volume_surge_count: int = 20
     t1: bool = True
 
     MIN_SURGE_SPAN: int = 180
+    MIN_VOLUME_SAMPLES: int = 5
     MARKET_OPEN_TIME: time = time(9, 30)
     BUY_ORDER_TIMEOUT: float = 120.0
     DEFAULT_LOT: int = 100
 
     parameters: list = [
         "price_add",
-        "surge_pct",
+        "window_gain_pct",
+        "day_gain_pct",
         "surge_window",
-        "max_day_gain_pct",
+        "volume_surge_ratio",
+        "volume_surge_count",
     ]
 
     variables: list = [
@@ -117,17 +123,22 @@ class WatchlistSurgeStrategy(StrategyTemplate):
         volume = self._order_volume(vt_symbol)
         if volume <= 0:
             return
-        price = self._order_price(vt_symbol, tick.last_price)
+        market = self.target_order_types.get(vt_symbol) == ORDER_MARKET
+        price = self._market_price(tick) if market else self._order_price(tick.last_price)
+        order_type = OrderType.MARKET if market else OrderType.LIMIT
         self._block_until[vt_symbol] = tick.datetime + timedelta(seconds=self.BUY_ORDER_TIMEOUT)
-        vt_orderids = self.buy(vt_symbol, price, volume, mark=result.reason)
+        vt_orderids = self.buy(
+            vt_symbol, price, volume, mark=result.reason, order_type=order_type
+        )
         if not vt_orderids:
             self._report_failure(vt_symbol, price, volume, "委托没有发出去")
             return
         self.buy_monitor.track(vt_orderids, vt_symbol, mark=result.reason, moment=tick.datetime)
         name = self.symbol_name(vt_symbol)
+        price_text = f"市价 保护价 {price:.2f}" if market else f"价格 {price:.2f}"
         message = (
             f"买入 {vt_symbol}({name}) {result.reason} "
-            f"价格 {price:.2f} 数量 {volume}"
+            f"{price_text} 数量 {volume}"
         )
         self.write_log(message)
         self.send_wecom(message)
@@ -254,10 +265,15 @@ class WatchlistSurgeStrategy(StrategyTemplate):
         minimum = int(getattr(contract, "min_volume", 0) or 0)
         return minimum if minimum > 0 else self.DEFAULT_LOT
 
-    def _order_price(self, vt_symbol: str, last_price: float) -> float:
-        if self.target_order_types.get(vt_symbol) == "市价":
-            return float(last_price)
+    def _order_price(self, last_price: float) -> float:
+        """限价：最新价加上策略里的 price_add。"""
         return float(last_price) + float(self.price_add)
+
+    def _market_price(self, tick: TickData) -> float:
+        """市价单的保护价。有涨停价就用涨停价，否则用最新价。"""
+        if tick.limit_up and tick.limit_up > 0:
+            return float(tick.limit_up)
+        return float(tick.last_price)
 
     def _report_failure(self, vt_symbol: str, price: float, volume: int, reason: str) -> None:
         name = self.symbol_name(vt_symbol)
@@ -299,6 +315,7 @@ class WatchlistSurgeStrategy(StrategyTemplate):
             turnover=bar.turnover,
             open_interest=bar.open_interest,
             pre_close=self._day_pre_close.get(vt_symbol, 0.0),
+            last_volume=bar.volume,
             gateway_name=bar.gateway_name,
         )
         self._last_bar_close[vt_symbol] = bar.close_price

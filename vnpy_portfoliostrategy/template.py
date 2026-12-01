@@ -7,7 +7,7 @@ from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
 from typing import Any, cast
 
-from vnpy.trader.constant import Interval, Direction, Offset
+from vnpy.trader.constant import Interval, Direction, Offset, OrderType
 from vnpy.trader.object import BarData, TickData, OrderData, TradeData, AccountData
 
 from .base import EngineType
@@ -481,9 +481,9 @@ class StrategyTemplate(ABC):
         if not order.is_active() and order.vt_orderid in self.active_orderids:
             self.active_orderids.remove(order.vt_orderid)
 
-    def buy(self, vt_symbol: str, price: float, volume: float, lock: bool = False, net: bool = False, mark: str = "") -> list[str]:
+    def buy(self, vt_symbol: str, price: float, volume: float, lock: bool = False, net: bool = False, mark: str = "", order_type: OrderType = OrderType.LIMIT) -> list[str]:
         """买入开仓"""
-        return self.send_order(vt_symbol, Direction.LONG, Offset.OPEN, price, volume, lock, net, mark)
+        return self.send_order(vt_symbol, Direction.LONG, Offset.OPEN, price, volume, lock, net, mark, order_type)
 
     def sell(self, vt_symbol: str, price: float, volume: float, lock: bool = False, net: bool = False, mark: str = "") -> list[str]:
         """卖出平仓"""
@@ -507,11 +507,12 @@ class StrategyTemplate(ABC):
         lock: bool = False,
         net: bool = False,
         mark: str = "",
+        order_type: OrderType = OrderType.LIMIT,
     ) -> list[str]:
         """发送委托"""
         if self.trading:
             vt_orderids: list = self.strategy_engine.send_order(
-                self, vt_symbol, direction, offset, price, volume, lock, net, mark
+                self, vt_symbol, direction, offset, price, volume, lock, net, mark, order_type
             )
 
             for vt_orderid in vt_orderids:

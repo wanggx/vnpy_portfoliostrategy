@@ -264,6 +264,7 @@ class StrategyEngine(BaseEngine):
         lock: bool,
         net: bool,
         mark: str = "",
+        order_type: OrderType = OrderType.LIMIT,
     ) -> list:
         """发送委托"""
         contract: ContractData | None = self.main_engine.get_contract(vt_symbol)
@@ -283,7 +284,7 @@ class StrategyEngine(BaseEngine):
             exchange=contract.exchange,
             direction=direction,
             offset=offset,
-            type=OrderType.LIMIT,
+            type=order_type,
             price=price,
             volume=volume,
             reference=self.create_order_reference(strategy),

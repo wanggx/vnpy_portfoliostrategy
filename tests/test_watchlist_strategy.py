@@ -2,7 +2,7 @@
 
 from datetime import datetime, timedelta
 
-from vnpy.trader.constant import Direction, Exchange, Offset, Status
+from vnpy.trader.constant import Direction, Exchange, Offset, OrderType, Status
 from vnpy.trader.object import OrderData, TickData, TradeData
 
 from vnpy_portfoliostrategy.signals.base import SignalResult, SignalType
@@ -29,8 +29,8 @@ class _Engine:
     def get_contract(self, vt_symbol: str):
         return None
 
-    def send_order(self, strategy, vt_symbol, direction, offset, price, volume, lock, net, mark=""):
-        self.sent.append((vt_symbol, price, volume, mark))
+    def send_order(self, strategy, vt_symbol, direction, offset, price, volume, lock, net, mark="", order_type=None):
+        self.sent.append((vt_symbol, price, volume, mark, order_type))
         if self._orders is not None and not self._orders:
             return []
         orderid = f"TEST.{len(self.sent)}"
@@ -87,7 +87,7 @@ def test_limit_buy_uses_price_add_and_blocks_for_two_minutes() -> None:
     strategy = _strategy(engine)
     start = datetime(2026, 6, 8, 10, 0)
     strategy.on_tick(_tick(start))
-    assert engine.sent == [("600519.SSE", 10.05, 300, "测试拉升")]
+    assert engine.sent == [("600519.SSE", 10.05, 300, "测试拉升", OrderType.LIMIT)]
 
     strategy.on_tick(_tick(start + timedelta(seconds=90)))
     assert len(engine.sent) == 1
@@ -109,7 +109,7 @@ def test_limit_buy_uses_price_add_and_blocks_for_two_minutes() -> None:
     ))
     strategy.on_tick(_tick(start + timedelta(seconds=121)))
     assert len(engine.sent) == 2
-    assert engine.sent[1][1:] == (10.05, 300, "测试拉升")
+    assert engine.sent[1][1:] == (10.05, 300, "测试拉升", OrderType.LIMIT)
 
 
 def test_market_order_uses_last_price_and_stops_at_target() -> None:
@@ -119,6 +119,7 @@ def test_market_order_uses_last_price_and_stops_at_target() -> None:
     start = datetime(2026, 6, 8, 10, 0)
     strategy.on_tick(_tick(start, 12))
     assert strategy.strategy_engine.sent[0][1:3] == (12.0, 200)
+    assert strategy.strategy_engine.sent[0][4] == OrderType.MARKET
 
     strategy.update_trade(TradeData(
         gateway_name="TEST",
@@ -145,20 +146,64 @@ def test_failed_send_is_reported_and_not_repeated_inside_the_lock() -> None:
     strategy = _strategy(engine)
     start = datetime(2026, 6, 8, 10, 0)
     strategy.on_tick(_tick(start))
-    assert engine.sent == [("600519.SSE", 10.05, 300, "测试拉升")]
+    assert engine.sent == [("600519.SSE", 10.05, 300, "测试拉升", OrderType.LIMIT)]
     assert any("买入失败" in message for message in engine.messages)
 
     strategy.on_tick(_tick(start + timedelta(seconds=30)))
     assert len(engine.sent) == 1
 
 
-def test_window_surge_needs_three_minutes() -> None:
-    from vnpy_portfoliostrategy.strategies.watchlist_surge.buy_signals import WatchlistBuySignal
+def test_window_or_previous_close_can_each_buy() -> None:
+    from vnpy_portfoliostrategy.strategies.watchlist_surge.buy_signals import (
+        SurgeOrSignal,
+        WindowSurgeSubSignal,
+    )
 
     strategy = _strategy()
-    signal = WatchlistBuySignal(strategy)
+    window = WindowSurgeSubSignal("600519.SSE", strategy)
     start = datetime(2026, 6, 8, 10, 0)
-    assert signal._window_gain("600519.SSE", _tick(start, 10))[0] is False
-    hit, text = signal._window_gain("600519.SSE", _tick(start + timedelta(seconds=180), 10.4))
-    assert hit is True
-    assert "窗口涨幅" in text
+    flat = _tick(start, 10)
+    flat.pre_close = 10
+    assert window.on_tick(flat, SignalResult()).type == SignalType.NONE
+    later = _tick(start + timedelta(seconds=180), 10.4)
+    later.pre_close = 10
+    hit = window.on_tick(later, SignalResult())
+    assert hit.type == SignalType.BUY
+    assert "窗口涨幅" in hit.reason
+
+    either = SurgeOrSignal("600519.SSE", strategy)
+    day = either.on_tick(_tick(start, 10), SignalResult())
+    assert day.type == SignalType.BUY
+    assert "昨收" in day.reason
+
+
+def _volume_tick(moment: datetime, price: float, last_volume: float) -> TickData:
+    tick = _tick(moment, price)
+    tick.last_volume = last_volume
+    tick.pre_close = price
+    return tick
+
+
+def test_volume_surge_buys_only_when_price_rises() -> None:
+    from vnpy_portfoliostrategy.strategies.watchlist_surge.buy_signals import VolumeUpSurgeSubSignal
+
+    strategy = _strategy()
+    strategy.volume_surge_ratio = 3
+    strategy.volume_surge_count = 20
+    signal = VolumeUpSurgeSubSignal("600519.SSE", strategy)
+    start = datetime(2026, 6, 8, 10, 0)
+    for index in range(5):
+        assert signal.on_tick(
+            _volume_tick(start + timedelta(seconds=index), 10, 100),
+            SignalResult(),
+        ).type == SignalType.NONE
+
+    down = signal.on_tick(_volume_tick(start + timedelta(seconds=6), 9.9, 1000), SignalResult())
+    assert down.type == SignalType.NONE
+
+    up_small = signal.on_tick(_volume_tick(start + timedelta(seconds=7), 10.1, 120), SignalResult())
+    assert up_small.type == SignalType.NONE
+
+    up_burst = signal.on_tick(_volume_tick(start + timedelta(seconds=8), 10.2, 1000), SignalResult())
+    assert up_burst.type == SignalType.BUY
+    assert up_burst.reason.startswith("爆量上涨")

@@ -11,7 +11,7 @@ from pandas import DataFrame
 from collections.abc import Callable
 from typing import Any
 
-from vnpy.trader.constant import Direction, Offset, Interval, Status
+from vnpy.trader.constant import Direction, Offset, Interval, Status, OrderType
 from vnpy.trader.database import DB_TZ, get_database, BaseDatabase
 from vnpy.trader.object import OrderData, TradeData, BarData
 from vnpy.trader.utility import round_to, extract_vt_symbol
@@ -1129,7 +1129,8 @@ class BacktestingEngine:
         volume: float,
         lock: bool,
         net: bool,
-        mark: str = ""
+        mark: str = "",
+        order_type: OrderType = OrderType.LIMIT,
     ) -> list[str]:
         """发送委托。买入现金不够、或卖出超过可卖量时整笔退回，不砍数量。"""
         price = round_to(price, self.priceticks.get(vt_symbol, 0.01))
@@ -1164,6 +1165,7 @@ class BacktestingEngine:
             offset=offset,
             price=price,
             volume=volume,
+            type=order_type,
             status=Status.SUBMITTING,
             datetime=self.datetime,
             gateway_name=self.gateway_name,
