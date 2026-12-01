@@ -683,6 +683,7 @@ class StrategyEngine(BaseEngine):
             self.write_log(_("创建策略失败，找不到策略类{}").format(class_name))
             return
 
+        vt_symbols = [symbol for symbol in (str(item).strip() for item in vt_symbols) if symbol]
         strategy: StrategyTemplate = strategy_class(self, strategy_name, vt_symbols, setting)
         self.strategies[strategy_name] = strategy
 
@@ -742,6 +743,8 @@ class StrategyEngine(BaseEngine):
         )
         t_subs: datetime = datetime.now()
         for vt_symbol in strategy.vt_symbols:
+            if not str(vt_symbol).strip():
+                continue
             contract: ContractData | None = self.main_engine.get_contract(vt_symbol)
             if contract:
                 req: SubscribeRequest = SubscribeRequest(

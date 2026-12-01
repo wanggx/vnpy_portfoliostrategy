@@ -91,6 +91,13 @@ class WatchlistSurgeStrategy(StrategyTemplate):
     def on_trading_open(self) -> None:
         """开盘锚点读一次监控名单并订阅。"""
         self._refresh_watchlist()
+        market_count = sum(
+            1 for value in self.target_order_types.values() if value == ORDER_MARKET
+        )
+        total = len(self.target_order_types)
+        self.write_log(
+            f"开盘读取监控名单：{total} 只，市价 {market_count} 只，限价 {total - market_count} 只"
+        )
 
     def on_time(self) -> None:
         """回测在撮合前撤掉已超时的买单，避免这根 K 线还去成交它。"""

@@ -133,7 +133,11 @@ class PortfolioStrategyManager(QtWidgets.QWidget):
 
         if n == editor.DialogCode.Accepted:
             setting: dict = editor.get_setting()
-            vt_symbols: list[str] = setting.pop("vt_symbols").split(",")
+            vt_symbols: list[str] = [
+                symbol.strip()
+                for symbol in setting.pop("vt_symbols").split(",")
+                if symbol.strip()
+            ]
             strategy_name: str = setting.pop("strategy_name")
 
             self.strategy_engine.add_strategy(
