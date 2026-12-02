@@ -1,7 +1,7 @@
-"""监控名单买入信号：窗口拉升、相对昨收、爆量上涨，再到行业情绪。
+"""监控名单买入信号。当前只启用爆量上涨。
 
-三条价格信号是或关系，任一成立就进入行业情绪。爆量上涨要求这一笔成交量放大，
-并且最新价高于上一笔成交价。价跌或持平的放量不买。
+窗口拉升、相对昨收、行业情绪的类都还在，只是没有挂进买入链。
+爆量上涨要求这一笔成交量放大，并且最新价高于上一笔成交价。价跌或持平的放量不买。
 """
 
 from __future__ import annotations
@@ -189,14 +189,17 @@ class VolumeUpSurgeSubSignal(SubSignal):
 
 
 class SurgeOrSignal(SubSignal):
-    """三条价格信号取或：窗口拉升、相对昨收、爆量上涨。
+    """价格信号。窗口拉升和相对昨收先停用，只留爆量上涨。
 
-    每一笔行情都先让三条信号更新自己的窗口和成交量基准，再采用第一条
-    成立的买入。窗口先于昨收，昨收先于爆量。后面的信号即使也成立，
-    也不覆盖前面的原因；爆量的成交量基准仍然会记下这一笔。
+    停用的类还留着，恢复时把工厂加回来。每一笔行情都会更新爆量的
+    成交量基准，再看这一笔是否买入。
     """
 
-    sub_factories = [WindowSurgeSubSignal, DayGainSubSignal, VolumeUpSurgeSubSignal]
+    sub_factories = [
+        # WindowSurgeSubSignal,
+        # DayGainSubSignal,
+        VolumeUpSurgeSubSignal,
+    ]
 
     def __init__(self, vt_symbol: str, strategy) -> None:
         super().__init__(vt_symbol, strategy)
@@ -296,9 +299,12 @@ class SectorBuySubSignal(SubSignal):
 
 
 class WatchlistBuySignal(SignalAggregator):
-    """窗口拉升、相对昨收或爆量上涨，然后行业情绪。"""
+    """目前只接爆量上涨。行业情绪先停用，类还留着。"""
 
-    sub_factories = [SurgeOrSignal, SectorBuySubSignal]
+    sub_factories = [
+        SurgeOrSignal,
+        # SectorBuySubSignal,
+    ]
 
     def on_tick(self, tick: TickData) -> SignalResult:
         super().on_tick(tick)

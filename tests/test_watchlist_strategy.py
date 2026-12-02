@@ -173,8 +173,7 @@ def test_window_or_previous_close_can_each_buy() -> None:
 
     either = SurgeOrSignal("600519.SSE", strategy)
     day = either.on_tick(_tick(start, 10), SignalResult())
-    assert day.type == SignalType.BUY
-    assert "昨收" in day.reason
+    assert day.type == SignalType.NONE
 
 
 def _volume_tick(moment: datetime, price: float, last_volume: float) -> TickData:

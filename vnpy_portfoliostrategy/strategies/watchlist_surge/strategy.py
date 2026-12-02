@@ -1,7 +1,7 @@
 """监控名单拉升策略：只买不卖。
 
 每天 ``on_trading_open`` 从 SqlApp 的 ``stock_watchlist`` 读一次名单。
-买入信号是窗口拉升、相对昨收或爆量上涨，再到行业情绪。
+买入信号目前只留爆量上涨。窗口拉升、相对昨收和行业情绪先停用，代码还在。
 委托类型看名单上的买入方式：市价发交易所市价单，限价发限价单。
 已成交数量达到名单上的买入数量就停止；没达到且信号成立就按差额继续买。
 买单发出后 120 秒内不再发第二笔，超时用行情时间撤掉剩余。
@@ -78,6 +78,7 @@ class WatchlistSurgeStrategy(StrategyTemplate):
         self.buy_monitor: OrderMonitor = OrderMonitor(
             self, timeout=self.BUY_ORDER_TIMEOUT, label="买入"
         )
+        self.buy_monitor.format_timeout_message = self._format_buy_timeout
         # 行情时间上的禁买截止。发出、失败、拒单都锁 120 秒。
         self._block_until: dict[str, datetime] = {}
         self._bar_day: dict[str, str] = {}
@@ -137,14 +138,15 @@ class WatchlistSurgeStrategy(StrategyTemplate):
         vt_orderids = self.buy(
             vt_symbol, price, volume, mark=result.reason, order_type=order_type
         )
+        kind = self._order_kind_text(market)
         if not vt_orderids:
-            self._report_failure(vt_symbol, price, volume, "委托没有发出去")
+            self._report_failure(vt_symbol, price, volume, "委托没有发出去", kind)
             return
         self.buy_monitor.track(vt_orderids, vt_symbol, mark=result.reason, moment=tick.datetime)
         name = self.symbol_name(vt_symbol)
-        price_text = f"市价 保护价 {price:.2f}" if market else f"价格 {price:.2f}"
+        price_text = f"保护价 {price:.2f}" if market else f"价格 {price:.2f}"
         message = (
-            f"买入 {vt_symbol}({name}) {result.reason} "
+            f"买入 {vt_symbol}({name}) {kind} {result.reason} "
             f"{price_text} 数量 {volume}"
         )
         self.write_log(message)
@@ -166,8 +168,9 @@ class WatchlistSurgeStrategy(StrategyTemplate):
         if order.status != Status.REJECTED:
             return
         name = self.symbol_name(order.vt_symbol)
+        kind = self._order_kind_text(order.type == OrderType.MARKET)
         message = (
-            f"委托被拒 {order.vt_symbol}({name}) 价格 {order.price:.2f} "
+            f"委托被拒 {order.vt_symbol}({name}) {kind} 价格 {order.price:.2f} "
             f"委托 {order.volume} 成交 {order.traded}"
         )
         self.write_log(message)
@@ -193,8 +196,9 @@ class WatchlistSurgeStrategy(StrategyTemplate):
         self.bought_positions[vt_symbol] = {"volume": new_volume, "price": new_price}
         self.sync_data()
         name = self.symbol_name(vt_symbol)
+        kind = self._order_kind_text(self.target_order_types.get(vt_symbol) == ORDER_MARKET)
         message = (
-            f"成交通知 {vt_symbol}({name}) 价格 {trade.price:.2f} 数量 {filled} "
+            f"成交通知 {vt_symbol}({name}) {kind} 价格 {trade.price:.2f} 数量 {filled} "
             f"累计 {new_volume}"
         )
         self.write_log(message)
@@ -282,9 +286,19 @@ class WatchlistSurgeStrategy(StrategyTemplate):
             return float(tick.limit_up)
         return float(tick.last_price)
 
-    def _report_failure(self, vt_symbol: str, price: float, volume: int, reason: str) -> None:
+    def _order_kind_text(self, market: bool) -> str:
+        return "市价单" if market else "限价单"
+
+    def _format_buy_timeout(self, record, order, elapsed: float) -> str:
+        text = OrderMonitor.format_timeout_message(self.buy_monitor, record, order, elapsed)
+        kind = self._order_kind_text(self.target_order_types.get(record.vt_symbol) == ORDER_MARKET)
+        return text.replace("委托超时告警", f"{kind}委托超时告警", 1)
+
+    def _report_failure(
+        self, vt_symbol: str, price: float, volume: int, reason: str, kind: str
+    ) -> None:
         name = self.symbol_name(vt_symbol)
-        message = f"买入失败 {vt_symbol}({name}) {reason} 价格 {price:.2f} 数量 {volume}"
+        message = f"买入失败 {vt_symbol}({name}) {kind} {reason} 价格 {price:.2f} 数量 {volume}"
         self.write_log(message)
         self.send_wecom(message)
 
