@@ -1,7 +1,8 @@
 """监控名单买入信号。当前只启用爆量上涨。
 
 窗口拉升、相对昨收、行业情绪的类都还在，只是没有挂进买入链。
-爆量上涨要求这一笔成交量放大，并且最新价高于上一笔成交价。价跌或持平的放量不买。
+爆量上涨要求这一笔成交量放大，并且相对近 N 笔最低价的涨幅达到配置。
+价跌、持平或涨幅不够都不买。
 """
 
 from __future__ import annotations
@@ -127,19 +128,22 @@ class VolumeUpSurgeSubSignal(SubSignal):
     ``last_volume`` 小于等于 0 的行情没有成交，不更新基准，也不比较价格。
 
     比较基准是这一笔之前的成交量，不含本笔，避免本笔大单抬高中位数。
-    只保留最近 ``volume_surge_count`` 笔（默认 20）。前序不足
+    只保留最近 ``volume_surge_count`` 笔（默认 200）。前序不足
     ``MIN_VOLUME_SAMPLES`` 笔（默认 5）时不判断。
 
     典型量 = 前序成交量的中位数。用中位数是为了不被更早的某一笔大单拉高。
     本笔成交量 >= 典型量 * ``volume_surge_ratio``（默认 3）才算放量。
 
-    上涨要求最新价严格高于上一笔有成交的价格。等于或低于上一笔时，
-    这一笔成交量仍然记进基准，但信号为空。因此爆量下跌不会买入。
+    涨幅相对近 ``volume_surge_gain_lookback`` 笔（默认 15）有成交价的最低价：
+    (最新价 - 近 N 笔最低价) / 最低价。达到 ``volume_surge_gain_pct``（默认 2%）
+    才算上涨。同时本笔价格必须高于上一笔有成交的价格，价跌或持平不买。
+    涨幅不够时，成交量和价格仍记进窗口，但信号为空。
     """
 
     def __init__(self, vt_symbol: str, strategy) -> None:
         super().__init__(vt_symbol, strategy)
         self._volumes: deque = deque()
+        self._prices: deque = deque()
         self._prev_price = 0.0
         self._result = SignalResult()
 
@@ -160,10 +164,23 @@ class VolumeUpSurgeSubSignal(SubSignal):
         keep = max(int(strategy.volume_surge_count), 1)
         while len(self._volumes) > keep:
             self._volumes.popleft()
+
+        self._prices.append(price)
+        lookback = max(int(strategy.volume_surge_gain_lookback), 1)
+        while len(self._prices) > lookback:
+            self._prices.popleft()
         self._prev_price = price
 
-        # 没有上一笔成交价，或者价格没有严格上涨：价跌、持平都不买。
+        # 价跌或持平不买；价格窗口未满时也不判断涨幅。
         if prev_price <= 0 or price <= prev_price:
+            return self._result
+        if len(self._prices) < lookback:
+            return self._result
+        low_price = min(self._prices)
+        if low_price <= 0:
+            return self._result
+        gain = (price - low_price) / low_price
+        if gain < float(strategy.volume_surge_gain_pct):
             return self._result
         if len(baseline) < strategy.MIN_VOLUME_SAMPLES:
             return self._result
@@ -175,7 +192,8 @@ class VolumeUpSurgeSubSignal(SubSignal):
             type=SignalType.BUY,
             reason=(
                 f"爆量上涨 本笔 {last_volume:.0f} 前序中位 {typical:.0f} "
-                f"价格 {prev_price:.2f} -> {price:.2f}"
+                f"近{lookback}笔最低 {low_price:.2f} -> {price:.2f} "
+                f"涨幅 {gain * 100:.2f}%"
             ),
         )
         return self._result

@@ -189,20 +189,35 @@ def test_volume_surge_buys_only_when_price_rises() -> None:
     strategy = _strategy()
     strategy.volume_surge_ratio = 3
     strategy.volume_surge_count = 20
+    strategy.volume_surge_gain_pct = 0.02
+    strategy.volume_surge_gain_lookback = 5
     signal = VolumeUpSurgeSubSignal("600519.SSE", strategy)
     start = datetime(2026, 6, 8, 10, 0)
+    # 先铺满成交量基准，价格停在低位附近。
     for index in range(5):
         assert signal.on_tick(
-            _volume_tick(start + timedelta(seconds=index), 10, 100),
+            _volume_tick(start + timedelta(seconds=index), 10.0, 100),
             SignalResult(),
         ).type == SignalType.NONE
 
-    down = signal.on_tick(_volume_tick(start + timedelta(seconds=6), 9.9, 1000), SignalResult())
+    # 爆量下跌：不买，但低点会进入近 N 笔价格窗口。
+    down = signal.on_tick(_volume_tick(start + timedelta(seconds=6), 9.8, 1000), SignalResult())
     assert down.type == SignalType.NONE
 
-    up_small = signal.on_tick(_volume_tick(start + timedelta(seconds=7), 10.1, 120), SignalResult())
+    # 回升但相对近 5 笔最低仍不足 2%，且量不够。
+    up_small = signal.on_tick(_volume_tick(start + timedelta(seconds=7), 9.9, 120), SignalResult())
     assert up_small.type == SignalType.NONE
 
-    up_burst = signal.on_tick(_volume_tick(start + timedelta(seconds=8), 10.2, 1000), SignalResult())
+    # 相对最低 9.8 已有约 2.04%，但这里用小量，仍不买。
+    short_vol = signal.on_tick(_volume_tick(start + timedelta(seconds=8), 10.0, 120), SignalResult())
+    assert short_vol.type == SignalType.NONE
+
+    # 持平放量：不买。
+    flat = signal.on_tick(_volume_tick(start + timedelta(seconds=9), 10.0, 1000), SignalResult())
+    assert flat.type == SignalType.NONE
+
+    # 相对近 5 笔最低 9.8 涨超 2%，且放量：买入。
+    up_burst = signal.on_tick(_volume_tick(start + timedelta(seconds=10), 10.05, 1000), SignalResult())
     assert up_burst.type == SignalType.BUY
     assert up_burst.reason.startswith("爆量上涨")
+    assert "近5笔最低 9.80" in up_burst.reason

@@ -29,18 +29,34 @@ class WatchlistSurgeStrategy(StrategyTemplate):
 
     author: str = "用Python的交易员"
 
+    # 限价买入时在最新价上加的偏移（元），市价单不用
     price_add: float = 0.05
+    # 窗口拉升：相对 surge_window 内最低价的涨幅门槛（当前信号链已停用）
     window_gain_pct: float = 0.03
+    # 相对昨收涨幅门槛（当前信号链已停用）
     day_gain_pct: float = 0.02
+    # 窗口拉升看的行情时间跨度（秒），默认 5 分钟（当前信号链已停用）
     surge_window: int = 300
+    # 爆量：本笔成交量相对前序中位数的放大倍数，达到才算放量
     volume_surge_ratio: float = 3.0
-    volume_surge_count: int = 20
+    # 爆量：用于算前序中位数的最近成交笔数（默认 200）
+    volume_surge_count: int = 200
+    # 爆量上涨：相对近 N 笔最低价的涨幅门槛
+    volume_surge_gain_pct: float = 0.02
+    # 爆量上涨：涨幅参照的近 N 笔有成交价格（默认 15，约 45 秒）
+    volume_surge_gain_lookback: int = 15
+    # T+1：True 时按 A 股现货规则（本策略只买不卖，主要留给模板/持仓口径）
     t1: bool = True
 
+    # 窗口拉升：窗口内最早一笔到现在至少覆盖这么多秒才判定（当前信号链已停用）
     MIN_SURGE_SPAN: int = 180
+    # 爆量：前序成交量样本少于此笔数时不判断
     MIN_VOLUME_SAMPLES: int = 5
+    # 连续竞价开始时刻；此前集合竞价不做买卖判定
     MARKET_OPEN_TIME: time = time(9, 30)
+    # 买单发出后监控超时（秒）；超时用行情时间撤剩余，期间不发第二笔
     BUY_ORDER_TIMEOUT: float = 120.0
+    # 名单未写数量时的默认买入股数
     DEFAULT_LOT: int = 100
 
     parameters: list = [
@@ -50,6 +66,8 @@ class WatchlistSurgeStrategy(StrategyTemplate):
         "surge_window",
         "volume_surge_ratio",
         "volume_surge_count",
+        "volume_surge_gain_pct",
+        "volume_surge_gain_lookback",
     ]
 
     variables: list = [
