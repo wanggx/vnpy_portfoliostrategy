@@ -132,10 +132,10 @@ class VolumeUpSurgeSubSignal(SubSignal):
     ``MIN_VOLUME_SAMPLES`` 笔（默认 5）时不判断。
 
     典型量 = 前序成交量的中位数。用中位数是为了不被更早的某一笔大单拉高。
-    本笔成交量 >= 典型量 * ``volume_surge_ratio``（默认 3）才算放量。
+    本笔成交量 >= 典型量 * ``volume_surge_ratio``（默认 15）才算放量。
 
     涨幅相对近 ``volume_surge_gain_lookback`` 笔（默认 15）有成交价的最低价：
-    (最新价 - 近 N 笔最低价) / 最低价。达到 ``volume_surge_gain_pct``（默认 2%）
+    (最新价 - 近 N 笔最低价) / 最低价。达到 ``volume_surge_gain_pct``（默认 1.5%）
     才算上涨。同时本笔价格必须高于上一笔有成交的价格，价跌或持平不买。
     涨幅不够时，成交量和价格仍记进窗口，但信号为空。
     """

@@ -37,12 +37,12 @@ class WatchlistSurgeStrategy(StrategyTemplate):
     day_gain_pct: float = 0.02
     # 窗口拉升看的行情时间跨度（秒），默认 5 分钟（当前信号链已停用）
     surge_window: int = 300
-    # 爆量：本笔成交量相对前序中位数的放大倍数，达到才算放量
-    volume_surge_ratio: float = 3.0
+    # 爆量：本笔成交量相对前序中位数的放大倍数，达到才算放量（默认 15 倍）
+    volume_surge_ratio: float = 15.0
     # 爆量：用于算前序中位数的最近成交笔数（默认 200）
     volume_surge_count: int = 200
-    # 爆量上涨：相对近 N 笔最低价的涨幅门槛
-    volume_surge_gain_pct: float = 0.02
+    # 爆量上涨：相对近 N 笔最低价的涨幅门槛（默认 1.5%）
+    volume_surge_gain_pct: float = 0.015
     # 爆量上涨：涨幅参照的近 N 笔有成交价格（默认 15，约 45 秒）
     volume_surge_gain_lookback: int = 15
     # T+1：True 时按 A 股现货规则（本策略只买不卖，主要留给模板/持仓口径）
