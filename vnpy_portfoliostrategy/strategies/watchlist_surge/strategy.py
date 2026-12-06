@@ -3,8 +3,15 @@
 每天 ``on_trading_open`` 从 SqlApp 的 ``stock_watchlist`` 读一次名单。
 买入信号目前只留爆量上涨。窗口拉升、相对昨收和行业情绪先停用，代码还在。
 委托类型看名单上的买入方式：市价发交易所市价单，限价发限价单。
-已成交数量达到名单上的买入数量就停止；没达到且信号成立就按差额继续买。
+持仓以 ``pos_data`` 为准（策略成交累加 + ``EVENT_POSITION`` 与券商对齐）；
+``get_pos`` 达到名单目标量就停止，不足则按差额继续买。App 手工卖出后仓位
+会随持仓事件下降，但**当天不再买入该标的**（记入 ``manual_sell_dates``）；
+次日解除。同标的尽量不要多个组合策略一起买。
 买单发出后 120 秒内不再发第二笔，超时用行情时间撤掉剩余。
+
+资金约束：实盘总占用（``context.deployed_cash`` = 持仓成本 + 在途买单）不超过
+``max_cash`` 元。回测不使用这个上限，由回测引擎初始资金决定能不能买。资金校验
+在买入链尾的 ``CashGateSubSignal`` 完成；不足时不发单，同一标的当日只告警一次。
 """
 
 from __future__ import annotations
@@ -45,6 +52,8 @@ class WatchlistSurgeStrategy(StrategyTemplate):
     volume_surge_gain_pct: float = 0.015
     # 爆量上涨：涨幅参照的近 N 笔有成交价格（默认 15，约 45 秒）
     volume_surge_gain_lookback: int = 15
+    # 实盘总占用上限（元）。回测不使用，由引擎初始资金约束。
+    max_cash: float = 100000.0
     # T+1：True 时按 A 股现货规则（本策略只买不卖，主要留给模板/持仓口径）
     t1: bool = True
 
@@ -68,6 +77,7 @@ class WatchlistSurgeStrategy(StrategyTemplate):
         "volume_surge_count",
         "volume_surge_gain_pct",
         "volume_surge_gain_lookback",
+        "max_cash",
     ]
 
     variables: list = [
@@ -75,7 +85,7 @@ class WatchlistSurgeStrategy(StrategyTemplate):
         "target_volumes",
         "target_order_types",
         "last_refresh_date",
-        "bought_positions",
+        "manual_sell_dates",
     ]
 
     def __init__(
@@ -90,8 +100,11 @@ class WatchlistSurgeStrategy(StrategyTemplate):
         self.target_volumes: dict[str, int] = {}
         self.target_order_types: dict[str, str] = {}
         self.last_refresh_date: str = ""
-        # vt_symbol -> {"volume": int, "price": float}，只累加买入成交
-        self.bought_positions: dict[str, dict] = {}
+        # 外部减仓（App 卖出等）日期：vt_symbol -> YYYYMMDD，当天禁买，落盘重启仍有效
+        self.manual_sell_dates: dict[str, str] = {}
+        # 资金不足运行时状态（仅内存）：当日跳过次数、企微全局节流时间戳
+        self.cash_short_count: int = 0
+        self.cash_short_last_alert_ts: float = 0.0
         self.buy_signal: WatchlistBuySignal = WatchlistBuySignal(self)
         self.buy_monitor: OrderMonitor = OrderMonitor(
             self, timeout=self.BUY_ORDER_TIMEOUT, label="买入"
@@ -136,7 +149,9 @@ class WatchlistSurgeStrategy(StrategyTemplate):
         if vt_symbol not in self.target_volumes:
             return
         result = self.buy_signal.on_tick(tick)
-        if self._bought_volume(vt_symbol) >= int(self.target_volumes[vt_symbol]):
+        if self.is_manual_sell_blocked(vt_symbol):
+            return
+        if self.get_pos(vt_symbol) >= int(self.target_volumes[vt_symbol]):
             return
         if self.buy_monitor.is_pending(vt_symbol):
             return
@@ -146,11 +161,15 @@ class WatchlistSurgeStrategy(StrategyTemplate):
         if result.type != SignalType.BUY:
             return
 
-        volume = self._order_volume(vt_symbol)
+        # 买入链里的 BuyPlan 已填好数量和价格；测试替身没有时再现算
+        volume = int(result.volume) if result.volume > 0 else self._order_volume(vt_symbol)
         if volume <= 0:
             return
         market = self.target_order_types.get(vt_symbol) == ORDER_MARKET
-        price = self._market_price(tick) if market else self._order_price(tick.last_price)
+        if result.price > 0:
+            price = float(result.price)
+        else:
+            price = self._market_price(tick) if market else self._order_price(tick.last_price)
         order_type = OrderType.MARKET if market else OrderType.LIMIT
         self._block_until[vt_symbol] = tick.datetime + timedelta(seconds=self.BUY_ORDER_TIMEOUT)
         vt_orderids = self.buy(
@@ -202,22 +221,12 @@ class WatchlistSurgeStrategy(StrategyTemplate):
         filled = int(trade.volume)
         if filled <= 0:
             return
-        current = self.bought_positions.get(vt_symbol) or {"volume": 0, "price": 0.0}
-        old_volume = int(current.get("volume", 0))
-        old_price = float(current.get("price", 0.0))
-        new_volume = old_volume + filled
-        new_price = (
-            (old_volume * old_price + filled * float(trade.price)) / new_volume
-            if new_volume > 0
-            else float(trade.price)
-        )
-        self.bought_positions[vt_symbol] = {"volume": new_volume, "price": new_price}
         self.sync_data()
         name = self.symbol_name(vt_symbol)
         kind = self._order_kind_text(self.target_order_types.get(vt_symbol) == ORDER_MARKET)
         message = (
             f"成交通知 {vt_symbol}({name}) {kind} 价格 {trade.price:.2f} 数量 {filled} "
-            f"累计 {new_volume}"
+            f"累计 {self.get_pos(vt_symbol)}"
         )
         self.write_log(message)
         self.send_wecom(message)
@@ -277,16 +286,57 @@ class WatchlistSurgeStrategy(StrategyTemplate):
         self.sync_data()
         self.put_event()
 
-    def _bought_volume(self, vt_symbol: str) -> int:
-        position = self.bought_positions.get(vt_symbol) or {}
-        return int(position.get("volume", 0))
+    def sync_t1_position(
+        self,
+        vt_symbol: str,
+        volume: float,
+        yd_volume: float,
+        price: float = 0,
+    ) -> None:
+        """同步券商持仓；已同步过的标的若仓位变少，视为外部卖出，当天禁买。"""
+        already = self.is_position_synced(vt_symbol)
+        old = self.get_pos(vt_symbol)
+        super().sync_t1_position(vt_symbol, volume, yd_volume, price)
+        new = int(volume)
+        if not already or new >= old:
+            return
+        today = self._now().strftime("%Y%m%d")
+        if self.manual_sell_dates.get(vt_symbol) == today:
+            return
+        self.manual_sell_dates[vt_symbol] = today
+        name = self.symbol_name(vt_symbol)
+        message = (
+            f"外部减仓 {vt_symbol}({name}) {old} -> {new}，"
+            f"当天不再买入（截止 {today}）"
+        )
+        self.write_log(message)
+        self.send_wecom(message)
+        self.sync_data()
+        self.put_event()
+
+    def is_manual_sell_blocked(self, vt_symbol: str) -> bool:
+        """App 等外部卖出后，当天禁止再买该标的。"""
+        return self.manual_sell_dates.get(vt_symbol) == self._now().strftime("%Y%m%d")
+
+    def calc_deployed_cash(self) -> float:
+        """已占用资金：``pos_data`` 持仓成本 + 在途买单（与 near_ma 同一口径）。"""
+        self.context.refresh()
+        return float(self.context.deployed_cash)
 
     def _order_volume(self, vt_symbol: str) -> int:
-        remaining = int(self.target_volumes.get(vt_symbol, 0)) - self._bought_volume(vt_symbol)
+        if self.is_manual_sell_blocked(vt_symbol):
+            return 0
+        remaining = int(self.target_volumes.get(vt_symbol, 0)) - self.get_pos(vt_symbol)
         lot = self._lot_size(vt_symbol)
         if lot <= 0:
             lot = self.DEFAULT_LOT
         return max(remaining // lot * lot, 0)
+
+    def _plan_buy_price(self, tick: TickData) -> float:
+        """按名单买入方式给出本笔委托价（市价用保护价，限价用最新价加偏移）。"""
+        if self.target_order_types.get(tick.vt_symbol) == ORDER_MARKET:
+            return self._market_price(tick)
+        return self._order_price(tick.last_price)
 
     def _lot_size(self, vt_symbol: str) -> int:
         main = getattr(self.strategy_engine, "main_engine", None)

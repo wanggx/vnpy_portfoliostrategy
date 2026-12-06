@@ -3,6 +3,10 @@
 窗口拉升、相对昨收、行业情绪的类都还在，只是没有挂进买入链。
 爆量上涨要求这一笔成交量放大，并且相对近 N 笔最低价的涨幅达到配置。
 价跌、持平或涨幅不够都不买。
+
+买入链尾：``BuyPlanSubSignal`` 补数量/价格，``CashGateSubSignal`` 按 ``max_cash``
+限制总占用（``pos_data`` 派生的 ``deployed_cash`` = 持仓成本 + 在途买单）；
+回测不启用该上限。
 """
 
 from __future__ import annotations
@@ -316,12 +320,120 @@ class SectorBuySubSignal(SubSignal):
         self.strategy.send_wecom(message)
 
 
+class BuyPlanSubSignal(SubSignal):
+    """前序 BUY 后补齐本笔数量和委托价，供资金闸门与策略下单共用。
+
+    数量按名单目标量减去 ``get_pos``（``pos_data``）的差额取整手；价格按市价/限价规则。
+    外部卖出当天禁买、或差额为 0 时否定为 NONE。
+    """
+
+    def __init__(self, vt_symbol: str, strategy) -> None:
+        super().__init__(vt_symbol, strategy)
+        self._result = SignalResult()
+
+    def on_tick(self, tick: TickData, prev: SignalResult) -> SignalResult:
+        if prev.type != SignalType.BUY:
+            self._result = SignalResult()
+            return self._result
+        strategy = self.strategy
+        if strategy.is_manual_sell_blocked(self.vt_symbol):
+            self._result = SignalResult()
+            return self._result
+        volume = strategy._order_volume(self.vt_symbol)
+        if volume <= 0:
+            self._result = SignalResult()
+            return self._result
+        price = strategy._plan_buy_price(tick)
+        self._result = SignalResult(
+            type=SignalType.BUY,
+            volume=volume,
+            price=price,
+            reason=prev.reason,
+        )
+        return self._result
+
+    def on_bar(self, bar: BarData, prev: SignalResult) -> SignalResult:
+        self._result = prev
+        return prev
+
+    def signal_result(self) -> SignalResult:
+        return self._result
+
+
+class CashGateSubSignal(SubSignal):
+    """链尾资金上限：前序有 BUY 才校验 ``deployed_cash`` + 本笔金额是否超过 ``max_cash``。
+
+    ``deployed_cash`` 来自 ``pos_data`` 持仓成本 + 在途买单（与 near_ma 同口径）。
+    超限则否定为 NONE（不发单），同一标的当日只告警一次；企微另有 60 秒全局节流。
+    回测不看策略资金上限，交给引擎按初始资金收单或拒单。
+    """
+
+    CASH_SHORT_ALERT_SEC: float = 60.0
+
+    def __init__(self, vt_symbol: str, strategy) -> None:
+        super().__init__(vt_symbol, strategy)
+        self._result = SignalResult()
+        self._alert_date = ""
+
+    def on_tick(self, tick: TickData, prev: SignalResult) -> SignalResult:
+        if prev.type != SignalType.BUY:
+            self._result = SignalResult()
+            return self._result
+
+        strategy = self.strategy
+        if not strategy.uses_own_cash_limit():
+            self._result = prev
+            return self._result
+
+        deployed = strategy.calc_deployed_cash()
+        needed = float(prev.price) * int(prev.volume)
+        if deployed + needed > float(strategy.max_cash):
+            self._alert_cash_short(tick, prev, deployed)
+            self._result = SignalResult()
+            return self._result
+
+        self._result = prev
+        return self._result
+
+    def _alert_cash_short(self, tick: TickData, prev: SignalResult, deployed: float) -> None:
+        today = tick.datetime.strftime("%Y%m%d")
+        if self._alert_date == today:
+            return
+        self._alert_date = today
+
+        strategy = self.strategy
+        strategy.cash_short_count += 1
+        name = strategy.symbol_name(self.vt_symbol)
+        message = (
+            f"资金不足，跳过买入 {self.vt_symbol}({name}) "
+            f"下单价 {prev.price:.2f} 数量 {prev.volume} "
+            f"已占用资金 {deployed:.2f} "
+            f"策略资金上限 {strategy.max_cash:.0f}"
+            f"（当日已跳过 {strategy.cash_short_count} 笔）"
+        )
+        strategy.write_log(message)
+
+        now_ts = tick.datetime.timestamp()
+        if now_ts - strategy.cash_short_last_alert_ts >= self.CASH_SHORT_ALERT_SEC:
+            strategy.cash_short_last_alert_ts = now_ts
+            strategy.send_wecom(message)
+
+    def on_bar(self, bar: BarData, prev: SignalResult) -> SignalResult:
+        self._result = prev
+        return prev
+
+    def signal_result(self) -> SignalResult:
+        return self._result
+
+
 class WatchlistBuySignal(SignalAggregator):
-    """目前只接爆量上涨。行业情绪先停用，类还留着。"""
+    """爆量上涨 → 补齐数量价格 → 资金上限。行业情绪先停用，类还留着。"""
 
     sub_factories = [
         SurgeOrSignal,
         # SectorBuySubSignal,
+        BuyPlanSubSignal,
+        CashGateSubSignal,
     ]
 
     def on_tick(self, tick: TickData) -> SignalResult:
