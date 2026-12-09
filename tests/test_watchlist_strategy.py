@@ -123,7 +123,7 @@ def test_market_order_uses_last_price_and_stops_at_target() -> None:
     strategy.target_volumes["600519.SSE"] = 250
     start = datetime(2026, 6, 8, 10, 0)
     strategy.on_tick(_tick(start, 12))
-    assert strategy.strategy_engine.sent[0][1:3] == (12.0, 200)
+    assert strategy.strategy_engine.sent[0][1:3] == (12.12, 200)
     assert strategy.strategy_engine.sent[0][4] == OrderType.MARKET
 
     strategy.update_trade(TradeData(

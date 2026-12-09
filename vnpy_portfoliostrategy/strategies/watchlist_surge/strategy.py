@@ -38,6 +38,8 @@ class WatchlistSurgeStrategy(StrategyTemplate):
 
     # 限价买入时在最新价上加的偏移（元），市价单不用
     price_add: float = 0.05
+    # 市价保护价相对最新价的百分比滑点（默认 1%）；与 price_add 取较大者
+    market_slippage_pct: float = 0.01
     # 窗口拉升：相对 surge_window 内最低价的涨幅门槛（当前信号链已停用）
     window_gain_pct: float = 0.03
     # 相对昨收涨幅门槛（当前信号链已停用）
@@ -70,6 +72,7 @@ class WatchlistSurgeStrategy(StrategyTemplate):
 
     parameters: list = [
         "price_add",
+        "market_slippage_pct",
         "window_gain_pct",
         "day_gain_pct",
         "surge_window",
@@ -349,10 +352,13 @@ class WatchlistSurgeStrategy(StrategyTemplate):
         return float(last_price) + float(self.price_add)
 
     def _market_price(self, tick: TickData) -> float:
-        """市价单的保护价。有涨停价就用涨停价，否则用最新价。"""
-        if tick.limit_up and tick.limit_up > 0:
-            return float(tick.limit_up)
-        return float(tick.last_price)
+        """市价保护价：最新价上浮 max(百分比滑点, price_add)。"""
+        last = float(tick.last_price)
+        if last <= 0:
+            return 0.0
+        slip = last * float(self.market_slippage_pct)
+        add = max(slip, float(self.price_add))
+        return round(last + add, 2)
 
     def _order_kind_text(self, market: bool) -> str:
         return "市价单" if market else "限价单"
